@@ -19,7 +19,7 @@ jobs:
     permissions:
       contents: write        # pushes upstream-sync/*; the base branch is written only by gh pr merge (auto_merge)
       pull-requests: write
-    uses: OEG-GmbH/fork-tools/.github/workflows/upstream-sync.yml@de6e04752cdafb659e558b6f1ec87302d1a7234b
+    uses: OEG-GmbH/fork-tools/.github/workflows/upstream-sync.yml@a6dc80846b2a5cb4477a6248d447a0671ff863d7
     with:
       upstream: pbakaus/impeccable
       base: ${{ inputs.base || 'main' }}
