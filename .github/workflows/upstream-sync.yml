@@ -1,0 +1,28 @@
+# Proposes and, when clean, merges the newest upstream state (auto_merge: a sync pull request without
+# a blocker is merged, nothing is pushed to main directly). The work is done by the pinned reusable workflow; see its README for the checks.
+name: upstream-sync
+
+on:
+  schedule:
+    - cron: '35 4 * * *'
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Branch the pull request targets (main, or a test branch with an older state)
+        type: string
+        default: main
+
+permissions: {}
+
+jobs:
+  sync:
+    permissions:
+      contents: write        # pushes upstream-sync/*; the base branch is written only by gh pr merge (auto_merge)
+      pull-requests: write
+    uses: OEG-GmbH/fork-tools/.github/workflows/upstream-sync.yml@de6e04752cdafb659e558b6f1ec87302d1a7234b
+    with:
+      upstream: pbakaus/impeccable
+      base: ${{ inputs.base || 'main' }}
+      plugin_paths: |
+        plugin
+      auto_merge: true

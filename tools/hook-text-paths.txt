@@ -1,0 +1,9 @@
+# Files whose content a hook (or the code that starts a session) puts in front of the model.
+# A sync that changes one of them always needs a person to read it: the upstream-sync pull request
+# is titled "[hook texts changed]". One git glob per line, "#" starts a comment.
+# The sync reads this list from the tree BEFORE the merge, so upstream cannot shorten it.
+# hook definitions and the plugin's agent and skill prompts (the marketplace loads plugin/)
+plugin/hooks/**
+**/hooks.json
+plugin/agents/**
+plugin/skills/**/*.md
