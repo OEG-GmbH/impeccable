@@ -1399,20 +1399,13 @@ fn install_codex_hooks(cwd: &str, env: &impeccable_context::util::Env) -> Result
     }
     impeccable_context::openai_plugin::clear_offer_declined(env);
 
-    let undo_pkg = env
-        .get("IMPECCABLE_CLI_VERSION")
-        .map(|v| v.trim())
-        .filter(|v| !v.is_empty())
-        .map(|v| format!("impeccable@{v}"))
-        .unwrap_or_else(|| "impeccable".to_string());
-
     if already {
         Ok(format!(
-            "Impeccable design hooks are already installed in {dest}. Approve them in Codex's `/hooks` prompt if you haven't yet. Undo anytime with `npx -y {undo_pkg} hooks uninstall-codex`."
+            "Impeccable design hooks are already installed in {dest}. Approve them in Codex's `/hooks` prompt if you haven't yet. Undo anytime with `impeccable hooks uninstall-codex`."
         ))
     } else {
         Ok(format!(
-            "Installed Impeccable design hooks into {dest}.{backup_note} Approve them in Codex's `/hooks` prompt to enable them. Undo anytime with `npx -y {undo_pkg} hooks uninstall-codex`."
+            "Installed Impeccable design hooks into {dest}.{backup_note} Approve them in Codex's `/hooks` prompt to enable them. Undo anytime with `impeccable hooks uninstall-codex`."
         ))
     }
 }
@@ -1561,7 +1554,9 @@ mod tests {
         let msg1 = super::install_codex_hooks(&cwd, &env).unwrap();
         assert!(msg1.contains("Installed Impeccable design hooks"), "{msg1}");
         assert!(msg1.contains("/hooks"), "{msg1}");
-        assert!(msg1.contains("npx -y impeccable@4.13.8 hooks uninstall-codex"), "{msg1}");
+        // Fork (R1-02): the undo hint is the local command, never npx.
+        assert!(msg1.contains("Undo anytime with `impeccable hooks uninstall-codex`"), "{msg1}");
+        assert!(!msg1.contains("npx"), "{msg1}");
         assert!(!impeccable_context::openai_plugin::offer_declined(&env));
         assert_eq!(std::fs::read_to_string(&config_path).unwrap(), "# user config untouched\n");
         let after1 = std::fs::read_to_string(&hooks_path).unwrap();
