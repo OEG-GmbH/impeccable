@@ -1370,7 +1370,7 @@ fn stage_codex_hook_launcher(env: &impeccable_context::util::Env) -> Result<Stri
 /// wrapper that execs that copy without the digest check against engine-checksums.txt; in the fork an engine starts
 /// only through the skill launcher. `hooks uninstall-codex` still removes an install made before.
 pub(crate) const OEG_CODEX_HOOKS_INSTALL_DISABLED: bool = true;
-pub(crate) const OEG_CODEX_HOOKS_INSTALL_MSG: &str = "impeccable hooks install-codex: im OEG-Fork deaktiviert (der Hook würde eine Kopie der Engine ohne Prüfsummen-Abgleich starten). Eine frühere Installation entfernt `impeccable hooks uninstall-codex`.";
+pub(crate) const OEG_CODEX_HOOKS_INSTALL_MSG: &str = "impeccable hooks install-codex: im OEG-Fork deaktiviert (der Hook würde eine Kopie der Engine ohne Prüfsummen-Abgleich starten). Ein früher eingerichteter Upstream-Hook läuft weiter, bis er entfernt ist; ein erneutes install-codex aktualisiert ihn nicht. Empfohlener erster Schritt: ihn über den Launcher dieses Skills entfernen, also `scripts/impeccable hooks uninstall-codex` im Skill-Verzeichnis ausführen, nicht ein `impeccable` aus dem PATH (das kann eine ältere Upstream-Engine sein).";
 
 fn install_codex_hooks(cwd: &str, env: &impeccable_context::util::Env) -> Result<String, String> {
     if OEG_CODEX_HOOKS_INSTALL_DISABLED {
@@ -1559,6 +1559,10 @@ mod tests {
         let err = super::install_codex_hooks(&cwd, &env).unwrap_err();
         assert_eq!(err, super::OEG_CODEX_HOOKS_INSTALL_MSG);
         assert!(!err.contains("npx"), "{err}");
+        // The undo goes through this skill's launcher, never a bare `impeccable` from PATH.
+        assert!(err.contains("`scripts/impeccable hooks uninstall-codex`"), "{err}");
+        assert!(err.contains("Ein früher eingerichteter Upstream-Hook läuft weiter"), "{err}");
+        assert!(!err.contains("`impeccable hooks uninstall-codex`"), "{err}");
         assert_eq!(std::fs::read_to_string(&hooks_path).unwrap(), before_help);
         assert!(!imp_home.join("codex-hooks").exists());
         let (mut io, _) = impeccable_common::Io::captured("", std::path::PathBuf::from(&cwd), env.clone());

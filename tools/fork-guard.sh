@@ -272,6 +272,11 @@ need crates/hook/src/admin.rs 'pub(crate) const OEG_CODEX_HOOKS_INSTALL_DISABLED
 need crates/hook/src/admin.rs '    if OEG_CODEX_HOOKS_INSTALL_DISABLED {' m
 before crates/hook/src/admin.rs '    if OEG_CODEX_HOOKS_INSTALL_DISABLED {' '    let launcher = stage_codex_hook_launcher(env)?;' m
 need crates/hook/src/admin.rs '"uninstall-codex" => uninstall_codex_hooks(&cwd, &rt.env),' m
+#    the message sends the user to this skill's launcher for the undo, never to an impeccable from PATH
+need crates/hook/src/admin.rs 'Ein früher eingerichteter Upstream-Hook läuft weiter, bis er entfernt ist' m
+need crates/hook/src/admin.rs '`scripts/impeccable hooks uninstall-codex` im Skill-Verzeichnis' m
+deny crates/hook/src/admin.rs 'OEG_CODEX_HOOKS_INSTALL_MSG: &str = ".*[^/]impeccable hooks uninstall-codex' m \
+  'pub(crate) const OEG_CODEX_HOOKS_INSTALL_MSG: &str = "Entferne ihn mit `impeccable hooks uninstall-codex`.";'
 need crates/hook/src/admin.rs 'fn install_codex_is_off_and_uninstall_still_removes_an_old_install()' m
 #    with the host off, the browser tools are listed only while a relay is up, and the bridge's answers
 #    name no npx step
