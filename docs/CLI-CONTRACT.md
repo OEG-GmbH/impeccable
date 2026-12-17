@@ -3858,7 +3858,10 @@ its usage and exits 0; otherwise it serves until stdin closes and exits 0.
   The check on `tools/list` is a connect and one probe, within about 100 ms.
   `initialize` says `tools.listChanged: true`: when the relay's socket changes
   after the agent listed (it appears, goes away, or is a new relay's in place
-  of a crashed one's file: compared by device, inode and change time), the next request is
+  of a crashed one's file: compared by device, inode and the start stamp the relay
+  writes into the socket's modification time, to the nanosecond, when it binds; a
+  filesystem may hand the new socket the old inode and, within one clock tick, the
+  old change time), the next request is
   preceded by one `notifications/tools/list_changed`.
 - **Native-messaging host.** Chrome starts `impeccable` with the extension's
   origin as its first argument (`chrome-extension://bdkgmiklpdmaojlpflclinlofgjfpabf/`,
@@ -3885,7 +3888,12 @@ its usage and exits 0; otherwise it serves until stdin closes and exits 0.
   `impeccable mcp` can post a best-effort Loop nudge card while Chrome waits
   for approval and withdraw it once answered or ended. Sites, Pro and every
   end of a session remain the extension's to decide.
-- **Registering the host with Chrome** (macOS and Linux). After a successful
+- **Registering the host with Chrome** (macOS and Linux). **OEG fork: off.**
+  `register` writes no launcher and no manifest; with a Chromium browser present
+  `install` prints `Impeccable-Browser-Host: im OEG-Fork deaktiviert (er würde eine
+  Engine ohne Prüfsummen-Abgleich starten); Chrome wird nicht registriert.`, because
+  the launcher below runs an engine from the cache without the digest check against
+  engine-checksums.txt (R1-07). Upstream's behaviour, for reference: after a successful
   `install` (or `skills install`), and not for `-h`/`--help` or when `CI` is
   set, and once `<home>/bin` holds an engine the launcher would run (a bundled
   engine fills no cache, so that install registers nothing until one does), the
