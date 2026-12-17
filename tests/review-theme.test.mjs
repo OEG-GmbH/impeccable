@@ -166,9 +166,9 @@ test('picker follows live OS changes while comp pixels and their background stay
     // Keep the sketch static: its own media queries also react to emulation on the original light-only picker.
     writeFileSync(path.join(cwd, 'sketch.html'), '<!doctype html><style>:root{color-scheme:light}body{margin:0}div{margin:120px;width:340px;height:220px;background:#2c8176}</style><div></div>');
     await page.goto(url);
-    const art = page.locator('.media > img').first();
+    const art = page.locator('.pic.inspo > img').first();
     await art.evaluate(img => img.decode());
-    const sketch = page.locator('.media.html:not(.html-pending)');
+    const sketch = page.locator('.pic.html:not(.pending)');
     await sketch.waitFor();
     const light = await appearance(page, 'body');
     const lightArt = await pixels(page, art);
@@ -179,11 +179,14 @@ test('picker follows live OS changes while comp pixels and their background stay
     await screenshot(page, 'picker-dark-desktop');
     assert.notEqual(dark.background, light.background);
     assert.equal(dark.scheme, 'dark');
-    await readableText(page, '.question', 'body');
-    await readableText(page, '.card[data-id="sample"] .face.front h2', '.card[data-id="sample"] .face.front');
-    await readableText(page, '.card[data-id="sample"] button.choose', '.card[data-id="sample"] button.choose');
-    // The primary action keeps its shape on the dark card, not one fill step off it.
-    const fills = await page.locator('.card[data-id="sample"] .face.front').evaluate(face => {
+    // Every word on the page reads against what it sits on, quiet ones included.
+    const sample = '.card[data-id="sample"]';
+    for (const words of ['h1', '.question', `${sample} h2`, `${sample} .cap`, `${sample} .larger`, `${sample} .change`, '#reroll', '#ask .send']) {
+      await readableText(page, words, 'body');
+    }
+    await readableText(page, `${sample} button.choose`, `${sample} button.choose`);
+    // The one filled button keeps its shape on the dark page, not one fill step off it.
+    const fills = await page.locator(`${sample} button.choose`).evaluate(button => {
       const ctx = document.createElement('canvas').getContext('2d');
       const lum = color => {
         ctx.fillStyle = color; ctx.fillRect(0, 0, 1, 1);
@@ -191,28 +194,36 @@ test('picker follows live OS changes while comp pixels and their background stay
           .map(v => v / 255).map(s => s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4)
           .reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i], 0);
       };
-      const a = lum(getComputedStyle(face.querySelector('button.choose')).backgroundColor);
-      const b = lum(getComputedStyle(face).backgroundColor);
+      const a = lum(getComputedStyle(button).backgroundColor);
+      const b = lum(getComputedStyle(document.body).backgroundColor);
       return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
     });
-    assert.ok(fills >= 3, `dark primary button fill contrast ${fills.toFixed(2)} against its card must reach 3:1`);
+    assert.ok(fills >= 3, `dark primary button fill contrast ${fills.toFixed(2)} against the page must reach 3:1`);
     await samePixels(page, lightArt, await pixels(page, art));
     await samePixels(page, lightSketch, await pixels(page, sketch, 80));
+    // The large view follows the theme around the picture, never through it.
     await art.click();
-    await page.locator('#lightbox.open').waitFor();
-    const darkLightbox = await appearance(page, '#lightbox');
-    const lightboxArt = await pixels(page, page.locator('#lightbox img'));
-    await screenshot(page, 'picker-dark-lightbox');
+    await page.locator('#big[open]').waitFor();
+    const large = page.locator('#stage .bigitem.on img');
+    await large.evaluate(img => img.decode());
+    const darkLarge = await appearance(page, '#big');
+    assert.equal(darkLarge.scheme, 'dark');
+    const largeArt = await pixels(page, large);
+    await readableText(page, '#bigname', '#big');
+    await readableText(page, '#bigcap', '#big');
+    await readableText(page, '#bigprev', '#big');
+    await screenshot(page, 'picker-dark-large');
     await setScheme(page, 'light');
-    assert.notEqual((await appearance(page, '#lightbox')).background, darkLightbox.background);
-    await samePixels(page, lightboxArt, await pixels(page, page.locator('#lightbox img')));
+    assert.notEqual((await appearance(page, '#big')).background, darkLarge.background);
+    await samePixels(page, largeArt, await pixels(page, large));
     await page.keyboard.press('Escape');
-    await page.locator('#lightbox[hidden]').waitFor({ state: 'attached' });
+    await page.locator('#big:not([open])').waitFor({ state: 'attached' });
     await setScheme(page, 'dark');
-    await page.locator('.bp-opt[data-bp="comp"]').click();
-    await page.getByRole('dialog').waitFor();
-    assert.equal((await appearance(page, '.bp-confirm-panel')).scheme, 'dark');
-    await screenshot(page, 'picker-dark-confirm');
+    await page.locator(`${sample} .change`).click();
+    await readableText(page, `${sample} .what`, `${sample} .what`);
+    await readableText(page, `${sample} .back`, 'body');
+    assert.notEqual(await page.locator(`${sample} .what`).evaluate(el => getComputedStyle(el).outlineStyle), 'none');
+    await screenshot(page, 'picker-dark-change');
     await page.keyboard.press('Escape');
     await page.locator('#steer').focus();
     assert.notEqual(await page.locator('#steer').evaluate(el => getComputedStyle(el).outlineStyle), 'none');
@@ -220,8 +231,9 @@ test('picker follows live OS changes while comp pixels and their background stay
     await page.waitForFunction(() => document.documentElement.scrollWidth <= innerWidth, null, { timeout: 5000 });
     await screenshot(page, 'picker-dark-mobile');
     await page.locator('.choose').first().click();
-    await page.locator('.done').waitFor();
+    await page.locator('body.picked').waitFor();
     assert.equal((await appearance(page, 'body')).scheme, 'dark');
+    await readableText(page, '.question', 'body');
   } finally {
     await page.close();
     await run(cwd, 'serve-question', '--stop', '--key', key);
@@ -396,6 +408,93 @@ test('grouped previews keep their original mattes and approved dimming in either
     await screenshot(page, 'group-dark-mobile');
   } finally {
     await page.close();
+    if (child && child.exitCode === null) {
+      child.kill();
+      await new Promise(resolve => child.once('exit', resolve));
+    }
+    rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test('plan review summary keeps "Not sent yet" visible beside the send button during and after undo toast fade', async () => {
+  const cwd = mkdtempSync(path.join(tmpdir(), 'review-plan-unsent-'));
+  let child;
+  try {
+    const server = await componentServer(cwd, {
+      schemaVersion: 3, id: 'plan-unsent-status', stage: 'components', title: 'Plan unsent status',
+      comp: { path: 'sample.png', width: 640, height: 400, background: '#e8d8b8' },
+      components: [{
+        id: 'art', name: 'Review sample', kind: 'image', role: 'asset', medium: 'Raster', note: 'Hero plate',
+        box: { x: 0, y: 0, w: 1, h: 1 }, preview: { kind: 'image', path: 'sample.png' }, dependencies: [],
+        material: { format: 'png', width: 640, height: 400, alpha: 'opaque' },
+      }],
+      codeRegions: [],
+    });
+    child = server.child;
+
+    const assertInViewport = async (page, locator, viewport, label) => {
+      const box = await locator.boundingBox();
+      assert.ok(box, `${label} should have a bounding box`);
+      assert.ok(box.x >= 0 && box.x + box.width <= viewport.width + 0.5, `${label} overflows horizontally at ${viewport.width}px: ${JSON.stringify(box)}`);
+      assert.ok(box.y >= 0 && box.y + box.height <= viewport.height + 0.5, `${label} falls outside viewport height at ${viewport.width}x${viewport.height}: ${JSON.stringify(box)}`);
+    };
+
+    const viewports = [
+      { width: 1440, height: 1000, submit: false },
+      { width: 390, height: 844, submit: true },
+    ];
+
+    for (const vp of viewports) {
+      const page = await browser.newPage({ viewport: { width: vp.width, height: vp.height }, colorScheme: 'light' });
+      try {
+        await page.clock.install();
+        await page.goto(server.url);
+        await page.locator('#start').click();
+        await page.locator('#decide-yes').click();
+
+        // Arrived on Summary automatically after approving the last item.
+        const sendRow = page.locator('.send-row');
+        await sendRow.waitFor();
+        const undoLine = sendRow.locator('.undo-line');
+        const statusLine = sendRow.locator('.send-status');
+        const sendBtn = sendRow.locator('#send');
+
+        assert.equal(await undoLine.isVisible(), true, `undo toast should appear on Summary arrival at ${vp.width}px`);
+        assert.match(await undoLine.textContent() ?? '', /Approved: Review sample\./);
+        assert.equal(await statusLine.isVisible(), true, `unsent status must be visible alongside undo toast at ${vp.width}px`);
+        assert.match(await statusLine.textContent() ?? '', /Not sent yet\.\s+Approval confirms nothing is missing from the comp\./);
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, `no horizontal overflow with toast at ${vp.width}px`);
+        await assertInViewport(page, undoLine, vp, 'undo toast');
+        await assertInViewport(page, statusLine, vp, 'unsent status (with toast)');
+        await assertInViewport(page, sendBtn, vp, 'send button (with toast)');
+
+        // Advance to the 6s undo timer: undo starts fading and disables its button,
+        // then clears cleanly from the DOM 450ms later while "Not sent yet." stays visible.
+        await page.clock.runFor(6000);
+        assert.equal(await undoLine.evaluate(el => el.classList.contains('gone')), true, `undo toast should enter fading state at 6s (${vp.width}px)`);
+        assert.equal(await sendRow.locator('#undo').isDisabled(), true, `undo button should be disabled once fade begins (${vp.width}px)`);
+        assert.equal(await statusLine.isVisible(), true, `unsent status must stay visible while undo fades (${vp.width}px)`);
+        await assertInViewport(page, statusLine, vp, 'unsent status (fading)');
+        await assertInViewport(page, sendBtn, vp, 'send button (fading)');
+
+        await page.clock.runFor(500);
+        assert.equal(await sendRow.locator('.undo-line').count(), 0, `undo toast should clear from DOM after fade (${vp.width}px)`);
+        assert.equal(await statusLine.isVisible(), true, `unsent status must remain visible after undo fades (${vp.width}px)`);
+        assert.match(await statusLine.textContent() ?? '', /Not sent yet\.\s+Approval confirms nothing is missing from the comp\./);
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, `no horizontal overflow after toast clears (${vp.width}px)`);
+        await assertInViewport(page, statusLine, vp, 'unsent status (after fade)');
+        await assertInViewport(page, sendBtn, vp, 'send button (after fade)');
+
+        if (vp.submit) {
+          await sendBtn.click();
+          await page.locator('.summary-head h1', { hasText: 'Plan and assets approved.' }).waitFor();
+          assert.equal(await sendRow.count(), 0, 'send row should disappear after decisions are sent');
+        }
+      } finally {
+        await page.close();
+      }
+    }
+  } finally {
     if (child && child.exitCode === null) {
       child.kill();
       await new Promise(resolve => child.once('exit', resolve));

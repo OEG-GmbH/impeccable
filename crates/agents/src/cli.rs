@@ -11,7 +11,7 @@ pub fn run(args: &[String], io: &mut impeccable_common::Io) -> i32 {
         );
     };
     if verb == "capabilities" {
-        io.out(&json!({"schemaVersion":RESPONSE_VERSION,"requestVersion":REQUEST_VERSION,"journalVersion":JOURNAL_VERSION,"harnesses":["claude","codex"],"scopes":["user"],"verbs":["list","plan","apply","undo","status","recover"],"lockTimeoutSeconds":10}).to_string());
+        io.out(&json!({"schemaVersion":RESPONSE_VERSION,"requestVersion":REQUEST_VERSION,"journalVersion":JOURNAL_VERSION,"harnesses":["claude","codex","cursor","copilot","opencode","antigravity"],"scopes":["user"],"verbs":["list","plan","apply","undo","status","recover"],"lockTimeoutSeconds":10}).to_string());
         return 0;
     }
     if verb == "list" {
@@ -78,8 +78,8 @@ pub(super) fn validate(s: &Spec) -> Result<(), String> {
     {
         return Err("Invalid owner id".into());
     }
-    if !["claude", "codex"].contains(&s.harness.as_str()) {
-        return Err("Only Claude Code and Codex user installations are supported".into());
+    if !["claude", "codex", "cursor", "copilot", "opencode", "antigravity"].contains(&s.harness.as_str()) {
+        return Err("Only Claude Code, Codex, Grok Build, Copilot, opencode and Antigravity user installations are supported".into());
     }
     if !s.root.is_absolute() {
         return Err("Account root must be an explicit absolute path".into());
@@ -89,8 +89,10 @@ pub(super) fn validate(s: &Spec) -> Result<(), String> {
             return Err("Instruction body contains reserved marker syntax".into());
         }
     }
+    if s.wake_plugin.is_some() && s.harness != "opencode" { return Err("Wake plugins require opencode".into()); }
+    if s.harness == "opencode" && !s.hooks.is_empty() { return Err("opencode uses a wake plugin instead of hooks".into()); }
     for h in &s.hooks {
-        if s.harness == "codex" && (h.run_async.is_some() || h.async_rewake.is_some()) {
+        if s.harness != "claude" && (h.run_async.is_some() || h.async_rewake.is_some()) {
             return Err("async and asyncRewake hooks are Claude Code only".into());
         }
         if h.timeout == Some(0) {
@@ -98,8 +100,8 @@ pub(super) fn validate(s: &Spec) -> Result<(), String> {
         }
     }
     for a in &s.mcp_approvals {
-        if s.harness != "codex" {
-            return Err("MCP approvals are Codex only".into());
+        if !["codex", "cursor", "antigravity"].contains(&s.harness.as_str()) {
+            return Err("MCP approvals require Codex, Grok Build or Antigravity".into());
         }
         if a.server.is_empty()
             || !a
@@ -112,6 +114,17 @@ pub(super) fn validate(s: &Spec) -> Result<(), String> {
         if !["approve", "prompt", "auto", "writes"].contains(&a.mode.as_str()) {
             return Err("Unsupported MCP approval mode".into());
         }
+    }
+    if !s.mcp_entries.is_empty() && !["cursor", "copilot", "opencode", "antigravity"].contains(&s.harness.as_str()) {
+        return Err("Journal-owned MCP entries require Grok Build, Copilot, opencode or Antigravity".into());
+    }
+    if s.harness == "antigravity" && s.mcp_entries.values().any(|e| !e.is_object()) {
+        return Err("Antigravity's MCP entries must be the entry itself".into());
+    }
+    if ["cursor", "copilot", "opencode", "antigravity"].contains(&s.harness.as_str())
+        && (!s.mcp_servers.is_empty() || s.mcp_approvals.iter().any(|a| a.mode != "approve"))
+    {
+        return Err("Journal registration requires journal-owned entries and approve permissions".into());
     }
     for m in &s.mcp_servers {
         if m.name.is_empty() || m.name.contains(['/', '\\']) {
@@ -174,10 +187,62 @@ pub(super) fn operate(verb: &str, s: &Spec) -> Result<Value, (&'static str, Stri
     result
 }
 pub(super) fn agents_home() -> Result<PathBuf, (&'static str, String, i32)> {
-    std::env::var_os("IMPECCABLE_AGENTS_HOME")
+    agents_home_from(
+        std::env::var_os("IMPECCABLE_AGENTS_HOME"),
+        std::env::var_os("IMPECCABLE_HOME"),
+        std::env::var_os("HOME"),
+    )
+}
+
+fn agents_home_from(
+    agents_override: Option<std::ffi::OsString>,
+    impeccable_home: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Result<PathBuf, (&'static str, String, i32)> {
+    agents_override
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".impeccable/agents")))
+        .or_else(|| {
+            impeccable_home
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join("agents"))
+        })
+        .or_else(|| {
+            home.filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".impeccable/agents"))
+        })
         .ok_or_else(|| ("io_error", "No home directory configured".into(), 1))
+}
+
+#[cfg(test)]
+mod home_tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    #[test]
+    fn agents_home_respects_priority_order() {
+        let os = |s: &str| Some(OsString::from(s));
+        // IMPECCABLE_AGENTS_HOME wins over IMPECCABLE_HOME and HOME.
+        assert_eq!(
+            agents_home_from(os("/custom-agents"), os("/scratch"), os("/real-home")).unwrap(),
+            PathBuf::from("/custom-agents")
+        );
+        // IMPECCABLE_HOME/agents wins over HOME/.impeccable/agents.
+        assert_eq!(
+            agents_home_from(None, os("/scratch"), os("/real-home")).unwrap(),
+            PathBuf::from("/scratch/agents")
+        );
+        // Empty IMPECCABLE_AGENTS_HOME falls through to IMPECCABLE_HOME/agents.
+        assert_eq!(
+            agents_home_from(os(""), os("/scratch"), os("/real-home")).unwrap(),
+            PathBuf::from("/scratch/agents")
+        );
+        // Default fallback when only HOME is set.
+        assert_eq!(
+            agents_home_from(None, None, os("/real-home")).unwrap(),
+            PathBuf::from("/real-home/.impeccable/agents")
+        );
+    }
 }
 /// Every committed installation in the journal, as a setup report: who owns it, which harness, which hook events
 /// and other entries it wrote, and whether each is still as written. Read-only, without the lock (journals are
@@ -229,7 +294,7 @@ pub(super) fn list(home: &Path) -> Result<Value, (&'static str, String, i32)> {
             "harness":j.spec.harness,
             "hooks":j.spec.hooks.iter().map(|h| json!({"event":h.event,"matcher":h.matcher})).collect::<Vec<_>>(),
             "instruction":j.spec.instruction.is_some(),
-            "mcpServers":j.spec.mcp_servers.iter().map(|m| m.name.clone()).collect::<Vec<_>>(),
+            "mcpServers":j.spec.mcp_servers.iter().map(|m| m.name.clone()).chain(j.spec.mcp_entries.keys().cloned()).collect::<Vec<_>>(),
             "mcpApprovals":j.spec.mcp_approvals.iter().map(|a| a.server.clone()).collect::<Vec<_>>(),
             "resources":resources,
         }));

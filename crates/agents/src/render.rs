@@ -5,20 +5,110 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use toml_edit::{ImDocument, Item, Value as TomlValue};
 
+pub(super) fn hooks_file(s: &Spec) -> PathBuf {
+    s.root.join(match s.harness.as_str() {
+        "claude" => "settings.json",
+        "codex" | "cursor" => "hooks.json",
+        "copilot" => "hooks/impeccable-loop.json",
+        "antigravity" => "config/hooks.json",
+        "opencode" => "plugin/impeccable-loop.ts",
+        _ => unreachable!(),
+    })
+}
+
+/// Dedicated wake resources use one journaled parent directory.
+pub(super) fn dedicated_wake_file(s: &Spec) -> Option<PathBuf> {
+    match s.harness.as_str() {
+        "copilot" if !s.hooks.is_empty() => Some(hooks_file(s)),
+        "opencode" if s.wake_plugin.is_some() => Some(hooks_file(s)),
+        _ => None,
+    }
+}
+
+/// Folders of the engine's own files that an apply creates when missing (and an undo removes when empty):
+/// the dedicated wake file's, or Antigravity's `config` (hooks/MCP) and `antigravity-cli` (approvals).
+pub(super) fn own_dirs(s: &Spec) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if s.harness == "antigravity" {
+        if !s.hooks.is_empty() || !s.mcp_entries.is_empty() {
+            dirs.push(s.root.join("config"));
+        }
+        if !s.mcp_approvals.is_empty() {
+            dirs.push(s.root.join("antigravity-cli"));
+        }
+        return dirs;
+    }
+    if let Some(dir) = dedicated_wake_file(s).and_then(|p| p.parent().map(Path::to_path_buf)) {
+        dirs.push(dir);
+    }
+    dirs
+}
+
+/// Whether `path` is a harness rule file (its instruction block lives there).
+pub(super) fn is_rule_file(path: &Path) -> bool {
+    path.ends_with("CLAUDE.md") || path.ends_with("AGENTS.md") || path.ends_with("GEMINI.md")
+}
+
+pub(super) fn approvals_file(s: &Spec, path: &Path) -> bool {
+    match s.harness.as_str() {
+        "cursor" => path.ends_with("cli-config.json"),
+        "antigravity" => path.ends_with("settings.json"),
+        _ => false,
+    }
+}
+
+pub(super) fn json_entries_file(s: &Spec, path: &Path) -> bool {
+    match s.harness.as_str() {
+        "cursor" => path.ends_with("mcp.json") || path.ends_with("cli-config.json"),
+        "copilot" => path.ends_with("mcp-config.json"),
+        "opencode" => path.ends_with("opencode.json"),
+        // By file name only: a linked `config` or `antigravity-cli` folder resolves to a folder named otherwise.
+        "antigravity" => path.ends_with("mcp_config.json") || path.ends_with("settings.json"),
+        _ => false,
+    }
+}
+
+pub(super) fn jsonc_allowed(harness: &str) -> bool {
+    matches!(harness, "antigravity" | "cursor" | "opencode")
+}
+
+pub(super) fn parse_unique_json_for(bytes: &[u8], allow_jsonc: bool) -> Result<Value, String> {
+    if impeccable_common::jsonc::is_blank_bytes(bytes) {
+        return Ok(json!({}));
+    }
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    if allow_jsonc {
+        let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+        let (stripped, _) = impeccable_common::jsonc::strip_jsonc(text).map_err(str::to_string)?;
+        if stripped.trim().is_empty() {
+            return Ok(json!({}));
+        }
+        return parse_unique_json(stripped.as_bytes()).map_err(|e| e.to_string());
+    }
+    parse_unique_json(bytes).map_err(|e| e.to_string())
+}
+
 pub(super) fn render(
     s: &Spec,
     path: &Path,
     before: Option<&[u8]>,
 ) -> Result<Vec<u8>, (&'static str, String, i32)> {
+    if s.harness == "opencode" && path.ends_with("plugin/impeccable-loop.ts") {
+        return Ok(s.wake_plugin.as_deref().unwrap_or_default().as_bytes().to_vec());
+    }
+    if json_entries_file(s, path) {
+        return render_json_entries(s, path, before, None, false);
+    }
     if s.harness == "codex" && path.ends_with("config.toml") {
         return render_codex_config(s, before);
     }
-    let is_rule = path.ends_with("CLAUDE.md") || path.ends_with("AGENTS.md");
+    let is_rule = is_rule_file(path);
     if is_rule {
         return render_rule(s, before);
     }
+    let allow_jsonc = jsonc_allowed(&s.harness);
     let mut value = if let Some(b) = before {
-        parse_unique_json(b).map_err(|_| {
+        parse_unique_json_for(b, allow_jsonc).map_err(|_| {
             (
                 "invalid_settings",
                 format!("Refusing non-plain JSON at {}", path.display()),
@@ -32,14 +122,17 @@ pub(super) fn render(
         return Err(("invalid_settings", "Expected JSON object".into(), 4));
     }
     let mut changed = false;
-    let hook_file = (s.harness == "claude" && path.ends_with("settings.json"))
-        || (s.harness == "codex" && path.ends_with("hooks.json"));
+    let hook_file = path == hooks_file(s);
     if hook_file && !s.hooks.is_empty() {
         let obj = value.as_object_mut().unwrap();
-        if !obj.contains_key("hooks") {
+        if ["cursor", "copilot"].contains(&s.harness.as_str()) && !obj.contains_key("version") {
+            obj.insert("version".into(), json!(1));
             changed = true;
         }
-        let hooks = obj.entry("hooks").or_insert(json!({}));
+        if !obj.contains_key(s.hooks_key()) {
+            changed = true;
+        }
+        let hooks = obj.entry(s.hooks_key()).or_insert(json!({}));
         if !hooks.is_object() {
             return Err(("invalid_settings", "hooks must be an object".into(), 4));
         }
@@ -55,7 +148,7 @@ pub(super) fn render(
             if !ev.is_array() {
                 return Err(("invalid_settings", "hook event must be an array".into(), 4));
             }
-            let entry = h.entry();
+            let entry = h.entry(&s.harness);
             let arr = ev.as_array_mut().unwrap();
             if !arr.contains(&entry) {
                 arr.push(entry);
@@ -65,6 +158,17 @@ pub(super) fn render(
     }
     if !changed {
         return Ok(before.map_or_else(|| b"{}\n".to_vec(), ToOwned::to_owned));
+    }
+    if allow_jsonc
+        && before
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .is_some_and(impeccable_common::jsonc::has_comments)
+    {
+        return Err((
+            "invalid_settings",
+            format!("Refusing to strip comments from {}", path.display()),
+            4,
+        ));
     }
     serde_json::to_vec_pretty(&value)
         .map(|mut b| {
@@ -80,12 +184,24 @@ pub(super) fn remove_owned(
     current: &[u8],
     original: Option<&[u8]>,
 ) -> Result<Option<Vec<u8>>, (&'static str, String, i32)> {
-    if (s.instruction.is_some() || path.ends_with("CLAUDE.md") || path.ends_with("AGENTS.md"))
+    if s.harness == "opencode" && path.ends_with("plugin/impeccable-loop.ts") {
+        return Ok((s.wake_plugin.as_deref().map(str::as_bytes) == Some(current)).then(|| original.unwrap_or_default().to_vec()));
+    }
+    if (s.instruction.is_some() || is_rule_file(path))
         && String::from_utf8_lossy(current).contains(&format!("impeccable:{}", s.owner))
     {
         return remove_rule_block(s, current, original).map(Some);
     }
-    if s.harness == "claude" && !s.hooks.is_empty() {
+    if s.harness == "antigravity" && json_entries_file(s, path) {
+        return render_json_entries(s, path, Some(current), original, true).map(Some);
+    }
+    if ["cursor", "copilot", "opencode"].contains(&s.harness.as_str()) {
+        if json_entries_file(s, path) {
+            return render_json_entries(s, path, Some(current), original, true).map(Some);
+        }
+        return remove_json_hooks(s, current, original);
+    }
+    if ["claude", "antigravity"].contains(&s.harness.as_str()) && !s.hooks.is_empty() {
         return remove_json_hooks(s, current, original);
     }
     if s.harness == "codex" && (!s.hooks.is_empty() || !s.mcp_approvals.is_empty()) {
@@ -134,7 +250,7 @@ pub(super) fn instruction_drift(
 
 /// The harness's rule file for this account root.
 pub(super) fn rule_file(s: &Spec) -> PathBuf {
-    s.root.join(if s.harness == "claude" { "CLAUDE.md" } else { "AGENTS.md" })
+    s.root.join(match s.harness.as_str() { "claude" => "CLAUDE.md", "antigravity" => "GEMINI.md", _ => "AGENTS.md" })
 }
 
 /// Whether this installation's resources are on disk, judged from the files
@@ -142,20 +258,23 @@ pub(super) fn rule_file(s: &Spec) -> PathBuf {
 /// exact hook entries in a JSON hook file. Shared settings such as Codex's
 /// `features.hooks` prove nothing and are not read.
 pub(super) fn installed_on_disk(s: &Spec) -> Option<PathBuf> {
+    if s.wake_plugin.as_ref().is_some_and(|p| fs::read(hooks_file(s)).is_ok_and(|b| b == p.as_bytes())) { return Some(hooks_file(s)); }
     let rules = rule_file(s);
     if fs::read_to_string(&rules).is_ok_and(|t| t.contains(&format!("<!-- impeccable:{} start -->", s.owner))) {
         return Some(rules);
     }
-    let hooks = s.root.join(if s.harness == "claude" { "settings.json" } else { "hooks.json" });
-    let value = fs::read(&hooks).ok().and_then(|b| parse_unique_json(&b).ok())?;
+    let hooks = hooks_file(s);
+    let value = fs::read(&hooks)
+        .ok()
+        .and_then(|b| parse_unique_json_for(&b, jsonc_allowed(&s.harness)).ok())?;
     s.hooks
         .iter()
         .any(|h| {
             value
-                .get("hooks")
+                .get(s.hooks_key())
                 .and_then(|v| v.get(&h.event))
                 .and_then(Value::as_array)
-                .is_some_and(|a| a.contains(&h.entry()))
+                .is_some_and(|a| a.contains(&h.entry(&s.harness)))
         })
         .then_some(hooks)
 }
@@ -163,24 +282,31 @@ pub(super) fn installed_on_disk(s: &Spec) -> Option<PathBuf> {
 /// The spec's hooks still in `settings` (JSON) in a form the engine didn't
 /// write: same command, other fields changed. Undo leaves them, and says so.
 pub(super) fn drifted_hooks(s: &Spec, settings: &[u8], original: Option<&[u8]>) -> Vec<String> {
-    let Ok(value) = parse_unique_json(settings) else { return vec![] };
-    let original = original.and_then(|b| parse_unique_json(b).ok());
+    let allow_jsonc = jsonc_allowed(&s.harness);
+    let Ok(value) = parse_unique_json_for(settings, allow_jsonc) else {
+        return vec![];
+    };
+    let original = original.and_then(|b| parse_unique_json_for(b, allow_jsonc).ok());
     let mut out = Vec::new();
     for h in &s.hooks {
-        let Some(entries) = value.get("hooks").and_then(|v| v.get(&h.event)).and_then(Value::as_array) else {
+        let Some(entries) = value.get(s.hooks_key()).and_then(|v| v.get(&h.event)).and_then(Value::as_array) else {
             continue;
         };
-        let ours = h.entry();
+        let ours = h.entry(&s.harness);
         let same_command = |e: &Value| {
-            e.get("hooks").and_then(Value::as_array).is_some_and(|hs| {
-                hs.iter().any(|c| c.get("command").and_then(Value::as_str) == Some(h.command.as_str()))
-            })
+            (["cursor", "copilot", "antigravity"].contains(&s.harness.as_str())
+                && e.get(if s.harness == "copilot" { "bash" } else { "command" }).and_then(Value::as_str) == Some(h.command.as_str()))
+                || e.get("hooks").and_then(Value::as_array).is_some_and(|hs| {
+                    hs.iter().any(|c| {
+                        c.get("command").and_then(Value::as_str) == Some(h.command.as_str())
+                    })
+                })
         };
         // An entry that was there before the install is the person's own.
         let preexisting = |e: &Value| {
             original
                 .as_ref()
-                .and_then(|o| o.get("hooks"))
+                .and_then(|o| o.get(s.hooks_key()))
                 .and_then(|v| v.get(&h.event))
                 .and_then(Value::as_array)
                 .is_some_and(|a| a.contains(e))
@@ -270,26 +396,42 @@ fn remove_json_hooks(
     current: &[u8],
     original: Option<&[u8]>,
 ) -> Result<Option<Vec<u8>>, (&'static str, String, i32)> {
-    let mut cur = parse_unique_json(current).map_err(|_| {
+    let allow_jsonc = jsonc_allowed(&s.harness);
+    let mut cur = parse_unique_json_for(current, allow_jsonc).map_err(|_| {
         (
             "invalid_settings",
             "Refusing invalid JSON during undo".into(),
             4,
         )
     })?;
-    let orig = original.and_then(|b| parse_unique_json(b).ok());
+    let orig = original.and_then(|b| parse_unique_json_for(b, allow_jsonc).ok());
     let Some(root) = cur.as_object_mut() else {
         return Ok(None);
     };
-    let Some(container) = root.get_mut("hooks").and_then(Value::as_object_mut) else {
+    let Some(container) = root.get_mut(s.hooks_key()).and_then(Value::as_object_mut) else {
         return Ok(None);
     };
     let changed = remove_hook_entries(s, container, orig.as_ref());
     if container.is_empty() {
-        root.remove("hooks");
+        root.remove(s.hooks_key());
+        if ["cursor", "copilot"].contains(&s.harness.as_str())
+            && orig.as_ref().and_then(|v| v.get("version")).is_none()
+            && root.get("version") == Some(&json!(1))
+        {
+            root.remove("version");
+        }
     }
     if !changed {
         return Ok(None);
+    }
+    if allow_jsonc
+        && std::str::from_utf8(current).is_ok_and(impeccable_common::jsonc::has_comments)
+    {
+        return Err((
+            "invalid_settings",
+            "Refusing to strip comments from hooks file during undo".into(),
+            4,
+        ));
     }
     serde_json::to_vec_pretty(&cur)
         .map(|mut b| {
@@ -315,9 +457,9 @@ fn remove_hook_entries(
         let Some(entries) = container.get_mut(key).and_then(Value::as_array_mut) else {
             continue;
         };
-        let entry = h.entry();
+        let entry = h.entry(&s.harness);
         let existed = original
-            .and_then(|v| v.get("hooks"))
+            .and_then(|v| v.get(s.hooks_key()))
             .and_then(|v| v.get(key))
             .and_then(Value::as_array)
             .is_some_and(|a| a.contains(&entry));
@@ -799,4 +941,172 @@ pub(super) fn render_rule(
         text.push_str(nl)
     }
     Ok(text.into_bytes())
+}
+
+/// The entry a journal-owned server is written as: the entry itself, or an older journal's URL as
+/// that harness's HTTP entry.
+fn mcp_entry(s: &Spec, given: &Value) -> Value {
+    let Some(url) = given.as_str() else { return given.clone() };
+    match s.harness.as_str() {
+        "cursor" => json!({"url":url}),
+        "copilot" => json!({"type":"http", "url":url, "tools":["*"]}),
+        "opencode" => json!({"type":"remote", "url":url, "enabled":true}),
+        _ => unreachable!(),
+    }
+}
+
+/// Edited entries must keep the journal even when other entries were removed.
+pub(super) fn drifted_http_servers(s: &Spec, path: &Path, current: &[u8], original: Option<&[u8]>) -> Vec<String> {
+    if !json_entries_file(s, path) || approvals_file(s, path) { return vec![]; }
+    let allow_jsonc = jsonc_allowed(&s.harness);
+    let Ok(current) = parse_unique_json_for(current, allow_jsonc) else { return vec![] };
+    let original = original.and_then(|b| parse_unique_json_for(b, allow_jsonc).ok());
+    let section = if s.harness == "opencode" { "mcp" } else { "mcpServers" };
+    s.mcp_entries.iter().filter_map(|(name, given)| {
+        let wanted = mcp_entry(s, given);
+        let prior = original.as_ref().and_then(|v| v.get(section)).and_then(|v| v.get(name));
+        let entry = current.get(section).and_then(|v| v.get(name));
+        // The baseline's own entry, put back by undo, is no edit of the person's.
+        (prior != Some(&wanted) && entry.is_some_and(|v| v != &wanted) && entry != prior).then(|| name.clone())
+    }).collect()
+}
+
+/// Journal-owned JSON resources. Undo removes only values absent in the baseline.
+pub(super) fn render_json_entries(
+    s: &Spec,
+    path: &Path,
+    before: Option<&[u8]>,
+    original: Option<&[u8]>,
+    undo: bool,
+) -> Result<Vec<u8>, (&'static str, String, i32)> {
+    let allow_jsonc = jsonc_allowed(&s.harness);
+    let before_has_comments = allow_jsonc
+        && before
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .is_some_and(impeccable_common::jsonc::has_comments);
+    let mut doc = before
+        .map(|b| parse_unique_json_for(b, allow_jsonc))
+        .transpose()
+        .map_err(|_| invalid_toml("Invalid MCP JSON"))?
+        .unwrap_or(json!({}));
+    let prior = original
+        .map(|b| parse_unique_json_for(b, allow_jsonc))
+        .transpose()
+        .map_err(|_| invalid_toml("Invalid original MCP JSON"))?
+        .unwrap_or(json!({}));
+    let root = doc
+        .as_object_mut()
+        .ok_or_else(|| invalid_toml("MCP config must be an object"))?;
+    if !approvals_file(s, path) {
+        let section = if s.harness == "opencode" { "mcp" } else { "mcpServers" };
+        let servers = root
+            .entry(section)
+            .or_insert(json!({}))
+            .as_object_mut()
+            .ok_or_else(|| invalid_toml("mcpServers must be an object"))?;
+        for (name, given) in &s.mcp_entries {
+            let wanted = mcp_entry(s, given);
+            if undo {
+                // Only an entry still as the engine wrote it is undone: removed, or the entry
+                // the baseline had under that name put back.
+                if servers.get(name) == Some(&wanted) {
+                    match prior.get(section).and_then(|v| v.get(name)) {
+                        Some(earlier) => { servers.insert(name.clone(), earlier.clone()); }
+                        None => { servers.remove(name); }
+                    }
+                }
+            } else {
+                servers.insert(name.clone(), wanted);
+            }
+        }
+        if undo && servers.is_empty() && prior.get(section).is_none() && !before_has_comments {
+            root.remove(section);
+        }
+    } else {
+        let permissions = root
+            .entry("permissions")
+            .or_insert(json!({}))
+            .as_object_mut()
+            .ok_or_else(|| invalid_toml("permissions must be an object"))?;
+        let allow = permissions
+            .entry("allow")
+            .or_insert(json!([]))
+            .as_array_mut()
+            .ok_or_else(|| invalid_toml("permissions.allow must be an array"))?;
+        for approval in &s.mcp_approvals {
+            let entry = match s.harness.as_str() {
+                "antigravity" => json!(format!("mcp({}/*)", approval.server)),
+                _ => json!(format!("Mcp({}:*)", approval.server)),
+            };
+            if undo {
+                if !prior
+                    .pointer("/permissions/allow")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| a.contains(&entry))
+                {
+                    allow.retain(|v| v != &entry);
+                }
+            } else if !allow.contains(&entry) {
+                allow.push(entry);
+            }
+        }
+        if undo && allow.is_empty() && prior.pointer("/permissions/allow").is_none() {
+            permissions.remove("allow");
+        }
+        if undo && permissions.is_empty() && prior.get("permissions").is_none() {
+            root.remove("permissions");
+        }
+    }
+    if before
+        .and_then(|b| parse_unique_json_for(b, allow_jsonc).ok())
+        .as_ref()
+        == Some(&doc)
+    {
+        return Ok(before.unwrap().to_vec());
+    }
+    if before_has_comments {
+        if approvals_file(s, path) {
+            return Err((
+                "invalid_settings",
+                format!("Refusing to strip comments from {}", path.display()),
+                4,
+            ));
+        }
+        let section = if s.harness == "opencode" { "mcp" } else { "mcpServers" };
+        let mut text = std::str::from_utf8(before.unwrap())
+            .map_err(|_| invalid_toml("Invalid MCP JSON"))?
+            .to_string();
+        for name in s.mcp_entries.keys() {
+            let pretty = doc
+                .get(section)
+                .and_then(|v| v.get(name))
+                .map(|v| serde_json::to_string_pretty(v).map_err(|_| invalid_toml("Could not serialize MCP JSON")))
+                .transpose()?;
+            text = impeccable_common::jsonc::splice_nested_object_entry(
+                &text,
+                section,
+                name,
+                pretty.as_deref(),
+            )
+            .ok_or_else(|| {
+                (
+                    "invalid_settings",
+                    format!("Refusing to strip comments from {}", path.display()),
+                    4,
+                )
+            })?;
+        }
+        if parse_unique_json_for(text.as_bytes(), true).ok().as_ref() != Some(&doc) {
+            return Err((
+                "invalid_settings",
+                format!("Refusing to strip comments from {}", path.display()),
+                4,
+            ));
+        }
+        return Ok(text.into_bytes());
+    }
+    let mut bytes = serde_json::to_vec_pretty(&doc)
+        .map_err(|_| invalid_toml("Could not serialize MCP JSON"))?;
+    bytes.push(b'\n');
+    Ok(bytes)
 }

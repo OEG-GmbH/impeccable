@@ -120,6 +120,54 @@ pub fn split_css_tokens(value: &str) -> Vec<String> {
     tokens
 }
 
+// ─── call and string extents ────────────────────────────────────────────────
+
+/// The index just past the `)` that closes the call whose `(` sits at
+/// `open`, or the end of `text` when it never closes. Strings hide parens, a
+/// backslash hides the character after it, and nested calls nest: the CSS
+/// tokenizer's own rules, so every caller agrees on where a `url()` or a
+/// gradient ends. Every index it returns is a char boundary.
+pub fn css_call_end(text: &str, open: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut i = open;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 1,
+            b'"' | b'\'' => {
+                i = css_string_end(text, i);
+                continue;
+            }
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    text.len()
+}
+
+/// The index just past the quote that closes the string whose opening quote
+/// sits at `open`, or the end of `text` when it never closes.
+pub fn css_string_end(text: &str, open: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut i = open + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 1;
+        } else if bytes[i] == bytes[open] {
+            return i + 1;
+        }
+        i += 1;
+    }
+    text.len()
+}
+
 // ─── cssPropToCamel ─────────────────────────────────────────────────────────
 
 static DASH_LOWER_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"-([a-z])").expect("DASH_LOWER_RE"));
@@ -267,6 +315,21 @@ fn font_size_base2(current: Option<&StyleValues>, parent: Option<&StyleValues>) 
     }
 }
 
+fn is_unitless_number(value: &str) -> bool {
+    js::trim(value).parse::<f64>().is_ok_and(f64::is_finite)
+}
+
+fn resolve_font_relative_px(value: &str, em_px: f64, root_font_px: f64) -> Option<f64> {
+    if let Some(num) = js::trim(value).strip_suffix("rem") {
+        if let Ok(n) = num.parse::<f64>() {
+            if n.is_finite() {
+                return Some(n * root_font_px);
+            }
+        }
+    }
+    resolve_length_px(value, em_px)
+}
+
 /// JS: css-cascade.mjs#normalizeStaticCssValue(prop, value, customProps, parentStyle, currentStyle = null)
 pub fn normalize_static_css_value(
     prop: &str,
@@ -274,6 +337,7 @@ pub fn normalize_static_css_value(
     custom_props: &CustomProps,
     parent_style: Option<&StyleValues>,
     current_style: Option<&StyleValues>,
+    root_font_px: f64,
 ) -> String {
     let mut resolved = resolve_var_refs(js::trim(value), custom_props);
     if resolved == "inherit" {
@@ -300,19 +364,20 @@ pub fn normalize_static_css_value(
     }
     if prop == "fontSize" {
         let base = font_size_base(parent_style);
-        if let Some(px) = resolve_length_px(&resolved, base) {
+        if let Some(px) = resolve_font_relative_px(&resolved, base, root_font_px) {
             resolved = format!("{}px", js::number_to_string(px));
         }
     }
     if prop == "letterSpacing" {
         let base = font_size_base2(current_style, parent_style);
-        if let Some(px) = resolve_length_px(&resolved, base) {
+        if let Some(px) = resolve_font_relative_px(&resolved, base, root_font_px) {
             resolved = format!("{}px", js::number_to_string(px));
         }
     }
-    if prop == "lineHeight" && resolved != "normal" {
+    // A child element inherits a unitless line-height as a number.
+    if prop == "lineHeight" && resolved != "normal" && !is_unitless_number(&resolved) {
         let base = font_size_base2(current_style, parent_style);
-        if let Some(px) = resolve_length_px(&resolved, base) {
+        if let Some(px) = resolve_font_relative_px(&resolved, base, root_font_px) {
             resolved = format!("{}px", js::number_to_string(px));
         }
     }

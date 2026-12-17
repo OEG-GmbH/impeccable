@@ -9,9 +9,13 @@ use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApiError {
-    /// The service answered with a status; `code` is its `error` field when
-    /// that is a plain identifier.
-    Status { status: u16, code: Option<String> },
+    /// The service answered with a status; `code` is its `error` field and
+    /// `field` is its optional `field` identifier when each is a plain token.
+    Status {
+        status: u16,
+        code: Option<String>,
+        field: Option<String>,
+    },
     /// No answer (DNS, connect, TLS, timeout), or an answer we could not read.
     Network(String),
 }
@@ -22,6 +26,17 @@ impl ApiError {
             ApiError::Status { code, .. } => code.as_deref(),
             ApiError::Network(_) => None,
         }
+    }
+    pub fn field(&self) -> Option<&str> {
+        match self {
+            ApiError::Status { field, .. } => field.as_deref(),
+            ApiError::Network(_) => None,
+        }
+    }
+    /// A signed-in person with no plan (a lapsed trial, an abandoned Checkout): every CLI
+    /// route answers `403 {"error":"not_entitled"}` (REN-3034). Background uploads skip it quietly.
+    pub fn not_entitled(&self) -> bool {
+        matches!(self, ApiError::Status { status: 403, code: Some(c), .. } if c == "not_entitled")
     }
     pub fn status(&self) -> Option<u16> {
         match self {
@@ -37,8 +52,23 @@ impl std::fmt::Display for ApiError {
             ApiError::Status {
                 status,
                 code: Some(code),
+                field: Some(field),
+            } => write!(f, "{code}: {field} (HTTP {status})"),
+            ApiError::Status {
+                status,
+                code: Some(code),
+                field: None,
             } => write!(f, "{code} (HTTP {status})"),
-            ApiError::Status { status, code: None } => write!(f, "HTTP {status}"),
+            ApiError::Status {
+                status,
+                code: None,
+                field: Some(field),
+            } => write!(f, "field {field} (HTTP {status})"),
+            ApiError::Status {
+                status,
+                code: None,
+                field: None,
+            } => write!(f, "HTTP {status}"),
             ApiError::Network(e) => f.write_str(e),
         }
     }
@@ -76,12 +106,13 @@ impl Client {
         };
         // ureq 2 gives timeout_connect precedence over its overall timeout.
         // DNS remains synchronous and unbounded in ureq; this cap bounds the
-        // connect operation, not resolution. Never move an upload to a detached
+        // connect operation, not resolution. Never move a report upload to a detached
         // worker: it could transmit after the caller's timeout or opt-out.
         let agent = builder
             .timeout_connect(deadline.min(Duration::from_secs(10)))
             .timeout_read(deadline.min(Duration::from_secs(30)))
             .timeout(deadline)
+            .user_agent(concat!("impeccable/", env!("CARGO_PKG_VERSION")))
             .redirects(0)
             .build();
         Client {
@@ -130,15 +161,56 @@ impl Client {
     pub fn get_taste(
         &self, url: &str, bearer: &str, etag: Option<&str>,
     ) -> Result<(u16, Option<String>, serde_json::Value), ApiError> {
+        self.get_conditional(url, bearer, etag, &[])
+    }
+
+    /// Conditional authenticated GET with optional `If-None-Match` and extra
+    /// headers. A 304 has no JSON body.
+    pub fn get_conditional(
+        &self,
+        url: &str,
+        bearer: &str,
+        etag: Option<&str>,
+        headers: &[(&str, &str)],
+    ) -> Result<(u16, Option<String>, serde_json::Value), ApiError> {
+        self.get_conditional_bounded(url, bearer, etag, headers, MAX_JSON)
+    }
+
+    /// [`Client::get_conditional`] with an explicit response-body byte cap:
+    /// streams at most `max_bytes + 1` bytes and refuses larger answers before
+    /// JSON parsing.
+    pub fn get_conditional_bounded(
+        &self,
+        url: &str,
+        bearer: &str,
+        etag: Option<&str>,
+        headers: &[(&str, &str)],
+        max_bytes: u64,
+    ) -> Result<(u16, Option<String>, serde_json::Value), ApiError> {
         self.checked(url)?;
         let mut req = self.agent.get(url)
             .set("accept", "application/json")
             .set("authorization", &bearer_header(bearer)?);
         if let Some(etag) = etag { req = req.set("if-none-match", etag); }
+        for (name, value) in headers {
+            req = req.set(name, value);
+        }
         let resp = req.call().map_err(classify)?;
         let status = resp.status();
         let etag = resp.header("etag").map(str::to_string);
-        let body = if status == 304 { serde_json::Value::Null } else { json_body(Ok(resp))? };
+        let body = if status == 304 {
+            serde_json::Value::Null
+        } else {
+            let mut buf = Vec::new();
+            resp.into_reader()
+                .take(max_bytes + 1)
+                .read_to_end(&mut buf)
+                .map_err(read_error)?;
+            if buf.len() as u64 > max_bytes {
+                return Err(ApiError::Network("answer too large".into()));
+            }
+            serde_json::from_slice(&buf).map_err(|_| ApiError::Network(NOT_JSON.into()))?
+        };
         Ok((status, etag, body))
     }
 
@@ -168,13 +240,50 @@ impl Client {
         bearer: &str,
         body: serde_json::Value,
     ) -> Result<serde_json::Value, ApiError> {
+        self.post_json_with(url, bearer, body, &[])
+    }
+
+    /// [`Client::post_json`] with extra request headers.
+    pub fn post_json_with(
+        &self,
+        url: &str,
+        bearer: &str,
+        body: serde_json::Value,
+        headers: &[(&str, &str)],
+    ) -> Result<serde_json::Value, ApiError> {
         self.checked(url)?;
-        let req = self
+        let mut req = self
             .agent
             .post(url)
             .set("accept", "application/json")
             .set("authorization", &bearer_header(bearer)?);
+        for (name, value) in headers {
+            req = req.set(name, value);
+        }
         json_body(req.send_json(body))
+    }
+
+    /// PUT `body` to a signed address on the account service (its token is in the URL, so no bearer is sent), with
+    /// its exact length and type; the JSON answer. An artifact asset's upload (REN-2123).
+    pub fn put_bytes(&self, url: &str, content_type: &str, body: &[u8]) -> Result<serde_json::Value, ApiError> {
+        self.checked(url)?;
+        let req = self.agent.put(url).set("accept", "application/json").set("content-type", content_type);
+        json_body(req.send_bytes(body))
+    }
+
+    /// The account service's origin every request stays on.
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    /// Critique frame upload: authenticated, same-origin, exact byte length.
+    pub fn post_capture(&self, url: &str, bearer: &str, body: &[u8]) -> Result<serde_json::Value, ApiError> {
+        self.checked(url)?;
+        json_body(self.agent.post(url)
+            .set("authorization", &bearer_header(bearer)?)
+            .set("content-type", "image/webp")
+            .set("content-length", &body.len().to_string())
+            .send_bytes(body))
     }
 
     /// GET returning the raw body (at most `max` bytes) and one named header.
@@ -224,15 +333,30 @@ fn classify(e: ureq::Error) -> ApiError {
         ureq::Error::Status(status, resp) => {
             let mut buf = Vec::new();
             let _ = resp.into_reader().take(16 * 1024).read_to_end(&mut buf);
-            let code = serde_json::from_slice::<serde_json::Value>(&buf)
-                .ok()
+            let parsed = serde_json::from_slice::<serde_json::Value>(&buf).ok();
+            let code = parsed
+                .as_ref()
                 .and_then(|v| v.get("error").and_then(|c| c.as_str()).map(str::to_string))
                 .filter(|c| {
                     c.len() <= 64
                         && c.bytes()
                             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
                 });
-            ApiError::Status { status, code }
+            let field = parsed
+                .as_ref()
+                .and_then(|v| v.get("field").and_then(|c| c.as_str()).map(str::to_string))
+                .filter(|c| {
+                    !c.is_empty()
+                        && c.len() <= 64
+                        && c.bytes().all(|b| {
+                            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
+                        })
+                });
+            ApiError::Status {
+                status,
+                code,
+                field,
+            }
         }
         // Never the transport's own text: ureq quotes a rejected header
         // line whole, and that line can be `authorization: Bearer <token>`.
@@ -288,6 +412,18 @@ pub fn valid_token(token: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b))
 }
 
+/// An agent for a loopback service other than the account service (a local
+/// dev server's own pages): loopback names only, no proxy, no redirects.
+pub fn loopback_agent(deadline: Duration) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .resolver(resolve_loopback)
+        .timeout_connect(deadline)
+        .timeout(deadline)
+        .user_agent(concat!("impeccable/", env!("CARGO_PKG_VERSION")))
+        .redirects(0)
+        .build()
+}
+
 /// Loopback rehearsal names resolve to loopback, without a resolver
 /// (RFC 6761 section 6.3); any other name is refused rather than looked up.
 fn resolve_loopback(netloc: &str) -> std::io::Result<Vec<SocketAddr>> {
@@ -309,6 +445,59 @@ fn resolve_loopback(netloc: &str) -> std::io::Result<Vec<SocketAddr>> {
         .collect())
 }
 
+/// Whether `raw` is a plain HTTP URL pointing strictly at a loopback host
+/// with an explicit non-zero port and no userinfo.
+pub fn is_loopback_http_redirect(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
+    };
+    if parsed.scheme() != "http" {
+        return false;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    if !parsed.port().is_some_and(|p| p != 0) {
+        return false;
+    }
+    match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
+}
+
+/// Plain HTTP GET to a strictly loopback URL, never following redirects and
+/// never consulting system DNS or proxy settings. Never quotes the URL in
+/// errors (it may carry a one-use authorization code).
+pub fn get_loopback_no_redirect(raw: &str, timeout: Duration) -> Result<(), &'static str> {
+    if !is_loopback_http_redirect(raw) {
+        return Err("invalid_redirect");
+    }
+    let agent = ureq::AgentBuilder::new()
+        .resolver(resolve_loopback)
+        .redirects(0)
+        .timeout_connect(timeout.min(Duration::from_secs(5)))
+        .timeout_read(timeout)
+        .timeout(timeout)
+        .user_agent(concat!("impeccable/", env!("CARGO_PKG_VERSION")))
+        .build();
+    match agent.get(raw).call() {
+        Ok(resp) => {
+            let mut sink = [0u8; 4096];
+            let _ = resp.into_reader().take(4096).read(&mut sink);
+            Ok(())
+        }
+        Err(ureq::Error::Status(_, resp)) => {
+            let mut sink = [0u8; 4096];
+            let _ = resp.into_reader().take(4096).read(&mut sink);
+            Ok(())
+        }
+        Err(ureq::Error::Transport(_)) => Err("callback_failed"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -326,6 +515,45 @@ mod tests {
             .is_loopback());
         assert!(resolve_loopback("10.0.0.1:8787").is_err());
         assert!(resolve_loopback("api.impeccable.style:443").is_err());
+    }
+
+    // Catches an artifact asset's upload sent with a bearer (its token is in the URL), without its exact length or
+    // type, or to another origin; and its answer not read.
+    #[test]
+    fn put_bytes_sends_exactly_the_bytes_and_no_credential() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut head = Vec::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                head.push(line.trim_end().to_ascii_lowercase());
+            }
+            let len: usize = head.iter().find_map(|h| h.strip_prefix("content-length: ")).unwrap().parse().unwrap();
+            let mut body = vec![0u8; len];
+            std::io::Read::read_exact(&mut reader, &mut body).unwrap();
+            let reply = "{\"key\":\"k\"}";
+            write!(&stream, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{reply}", reply.len()).unwrap();
+            (head, body)
+        });
+        let account = Account { issuer: format!("http://127.0.0.1:{port}"), home: std::env::temp_dir() };
+        let client = Client::new(&account);
+        let url = format!("http://127.0.0.1:{port}/api/artifacts/asset?token=t");
+        assert_eq!(client.put_bytes(&url, "image/png", b"12345").unwrap()["key"], "k");
+        let (head, body) = server.join().unwrap();
+        assert!(head[0].starts_with("put /api/artifacts/asset?token=t "), "{head:?}");
+        assert!(head.contains(&"content-type: image/png".to_string()) && head.contains(&"content-length: 5".to_string()), "{head:?}");
+        assert!(!head.iter().any(|h| h.starts_with("authorization")), "{head:?}");
+        assert_eq!(body, b"12345");
+        // Off the account's origin it never leaves.
+        assert!(client.put_bytes("https://elsewhere.example/u", "image/png", b"x").is_err());
     }
 
     #[test]
@@ -351,6 +579,23 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "refused a request outside the account service"
+        );
+    }
+
+    #[test]
+    fn loopback_http_redirect_accepts_only_loopback_http_with_port() {
+        assert!(is_loopback_http_redirect("http://127.0.0.1:54321/callback?code=abc"));
+        assert!(is_loopback_http_redirect("http://[::1]:54321/callback?code=abc"));
+        assert!(is_loopback_http_redirect("http://localhost:54321/callback?code=abc"));
+        assert!(!is_loopback_http_redirect("https://127.0.0.1:54321/callback?code=abc"));
+        assert!(!is_loopback_http_redirect("http://127.0.0.1/callback?code=abc"));
+        assert!(!is_loopback_http_redirect("http://user:pass@127.0.0.1:54321/callback"));
+        assert!(!is_loopback_http_redirect("http://example.com:8080/callback"));
+        assert!(!is_loopback_http_redirect("http://0.0.0.0:54321/callback"));
+        assert!(!is_loopback_http_redirect("http://sub.localhost:54321/callback"));
+        assert_eq!(
+            get_loopback_no_redirect("https://evil.example/cb?code=SECRET", Duration::from_secs(1)),
+            Err("invalid_redirect")
         );
     }
 }

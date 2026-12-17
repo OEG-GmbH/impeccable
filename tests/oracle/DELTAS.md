@@ -6,6 +6,19 @@ without review.
 
 Format: `- \`<case-id>\`: <what differs> (<why>)`
 
+## Logical block spacing in static scans (#1746)
+
+`cramped-padding-block-spacing.html` adds six flush cases and seven inset
+cases. The static cascade now maps `padding-block` and `margin-block`,
+including their start/end longhands, to the horizontal writing mode's
+top/bottom sides. The new JSON/text fixture goldens report only the six
+flush cases; single values, pairs, longhands and contained child margins
+clear all seven inset cases; variable pairs select their side only after
+substitution. No pre-existing antipattern fixture uses these
+block spacing properties, so their findings are unchanged.
+
+- `detect-dir-json-all-fixtures`, `detect-dir-text-all-fixtures`, `detect-dir-quiet-all-fixtures`, `detect-scope-layout-text`, `detect-scope-both`, `detect-no-advisory-json`, `detect-no-advisory-text`: six new cramped-padding findings from the new fixture. Existing aggregate goldens already carry accepted deltas and are intentionally not re-recorded. The type-only scope does not include this rule.
+
 ## Recorded 2026-08-17: the engine names its own commands
 
 The JS scripts printed their own file names in usage lines, directives, and
@@ -164,6 +177,41 @@ installed. The binary's `CLI_VERSION` moves from `3.6.0` to `4.0.0` with the
 CLI 4.0.0 release; it is what the binary prints when run directly.
 
 - Accepted until 2026-10-15 (#1028): `cli-version`.
+
+## Recorded 2026-09-10: sampled contrast on image-backed text (#560)
+
+The static engine now reads the pixels of a local `url()` background behind
+text instead of skipping the contrast check (docs/CLI-CONTRACT.md, "Sampled
+contrast"). The JS never had this path, so the new fixture
+`sampled-image-contrast.html` (with `sampled-images/`) has no JS golden; its
+cases were recorded from the engine, and the directory sweeps below moved
+only by that fixture's `low-contrast` findings, verified entry by entry. The
+fixture grew with the review of #806 (2026-10-05) and now carries twelve.
+Since the merge of #1200 (2026-10-27) its five copies of the white-on-light
+pair report once, with `(and 4 more)`, so the case counts eight findings.
+
+- `detect-fixture-json-sampled-image-contrast-html`, `detect-fixture-text-sampled-image-contrast-html`, `detect-fixture-json-sampled-images`, `detect-fixture-text-sampled-images`: new cases.
+- `detect-dir-json-all-fixtures`, `detect-dir-text-all-fixtures`, `detect-dir-quiet-all-fixtures`, `detect-no-advisory-json`, `detect-no-advisory-text`: the directory sweep picks up the new fixture. Re-recorded after each merge of main (last on 2026-10-18): main's entries plus the fixture's twelve findings and the one below. The text sweeps' regex-only note (`detect-regex-only-note`, #919) counts one more file than main's sweep does (58 to 59 as of main's `border-accent-blank-lines.css`): the fixture's `sampled-images/site.css`. `detect-scope-layout-text` carries the same note and moves with it.
+- `detect-fixture-json-surface-resolution-contrast-html`, `detect-fixture-text-surface-resolution-contrast-html`: 13 to 14. That fixture's `#flag-frosted-tagline` sits on a data-URI backdrop under a 95% fill, which its header called URL-engine only; the static engine now reads it by sampling, `sampled (coarse) 3.1:1 (need 4.5:1) — text #818898 on data:image/png`. A true positive gained, not a new false one: the browser pass flags the same text.
+
+## Recorded 2026-10-18: the edit hook never decodes an image (#560, maintainer review 2)
+
+The sampled-contrast path gained a persistent sample cache and a mode: `detect`
+decodes and writes the cache, every static scan the hook runs reads the cache
+alone and never opens an image file. One new case pins the user-visible
+contract, recorded from the binary and reviewed by hand:
+
+- `hook-edit-html-image-cache` (new): white copy on an uncached light photo.
+  Step 1, `hook`: "No deterministic design-quality issues found", nothing
+  sampled. Step 2, `detect`: the sampled `low-contrast` finding, which writes
+  the cache entry under the case's isolated home. Step 3, `hook`: the
+  `low-contrast` finding, taken from that entry without opening the image.
+
+Sampling the full decode at 36 box-averaged cell centers, in place of a 640px
+thumbnail, moved no golden: the fixture's images are flat or near-flat, and the
+photos' ratios round to the same decimals. Every other golden is unchanged.
+
+Re-recorded after the merge of #1202 (2026-11-02), which keys a cached finding on its rule and snippet plus its occurrence among identical findings: the cache entry reads `low-contrast:sampled (coarse) 1.2:1 (need 4.5:1) — text #fdfdfd on hero.png; p90 of 36 sample#1` where it read `low-contrast:0:sampled (coarse) 1.2:1 (need 4.5:1) — text #fdfdfd on hero.png; p90 of 36 sample`. The three steps' stdout, stderr and exit codes are byte-identical.
 
 ## Recorded 2026-09-12: the URL scan reads the page after the reveal sweep
 
@@ -7275,6 +7323,16 @@ Merging main into `detect-status-row-stripes` again (2026-10-23): the same five 
 
 New fixture `low-contrast-resting-states.html`: a stepper's inactive item beside the active one (opacity 0.3 by stylesheet with an opacity transition, the bright item carrying one more class token) reports as advisory in the URL engine (r13-t1), as does a checkout stepper's next step; text a script parked in its `style` attribute at the start of a reveal (Framer's start values, a scrubbed `max(.2, var(...))` opacity, a set of keys parked alike whose component the page shows lit elsewhere) is not at rest there and passes at its declared colour. The should-flag column carries the review's twins: a lone parked badge, parked nav links, an inline design token, a faint modifier, a clickable plan option, identical class lists, disclosure `summary` elements, unchecked `menuitemcheckbox` items, and keys parked alike whose lit peer is `display: none`. New cases `detect-fixture-json-low-contrast-resting-states-html` and `detect-fixture-text-low-contrast-resting-states-html`, recorded from the binary and reviewed by hand: the static engine reads no transition, transform or `will-change`, so it reports eighteen `low-contrast` warnings (the sixteen URL-engine findings, both advisories at full severity, plus the parked card and keys at their faded colour; it does not resolve the scrubbed opacity and scores that copy as declared), exit 2. The URL behaviour is pinned by `crates/browser/tests/transient_opacity.rs`. No existing per-fixture golden moved. The directory sweeps (`detect-dir-json-all-fixtures` and the other sweep cases) also gain these eighteen findings, but they are not re-recorded here: earlier entries list them as accepted deltas, so the oracle no longer compares them. The snapshot capture also reads computed `cursor` now (`STYLE_PROPS`); older recordings read it as empty. Review round, 2026-10-23 (#1148): three rows after the checkout stepper were added as should-flag twins for the control list (`summary`, `menuitemcheckbox`) and for a lit peer that must be shown; both fixture goldens were re-recorded from the binary and reviewed by hand, gaining exactly those three warnings, exit 2. A fourth row, a stepper item whose active sibling is `display: none` (a bright sibling must be shown), adds one more warning in both goldens.
 
+## Recorded 2026-10-19: one media environment for static HTML (#988)
+
+Static scans consider only styles that apply in the default desktop browser.
+The JSON and text fixture goldens record these changes:
+
+- `linked-url-patterns.html` loses the contrast finding on `div.inactive-media-stripes` inside `(max-width: 1px)`. The `@supports` case still reports.
+- `pattern-walk-inactive-at-rules.html` reports the active cyan glow and halo candidates instead of the magenta ones inside `(min-width: 4000px)`.
+- `static-media-environment.html` and `negative-media-dimensions.html` add four low-contrast findings each, with five inactive controls each.
+- `static-media-browser-defaults.html` adds eight contrast findings, one for each of seven desktop media defaults and one for the async stylesheet. The eight inactive controls and both companion CSS files produce no findings.
+
 ## Recorded 2026-10-26: one report per colour pair and per outer panel, counted (corpus/round14-counting)
 
 Taste calls r14-t2 and r14-t5 (`docs/CLI-CONTRACT.md`, "Round 14 counted repeats"). `low-contrast` reports each colour pair once on every path, the full pass included, and `nested-cards` reports an outer panel once; the finding that reports ends ` (and N more)` when it speaks for other elements. The static engine also counts the copies its SAFE_TAGS dedupe used to drop silently, so several pairs gain a count without losing a finding. Each case below was re-recorded from a release build of the binary and reviewed by hand with a script that weighs every finding as one plus its count: per case, no pair or panel lost weight, and the only weight moved is to the copies the dedupe now counts and to the fixture inks that changed.
@@ -7331,6 +7389,18 @@ Revised 2026-10-26 after review (round 14 branch B): `low-contrast-borrowed-grou
 
 Merged origin/main with round 14 branch F (one report per colour pair), 2026-10-26: the four faint ghost words in `low-contrast-borrowed-grounds.html` shared one composited colour pair at opacity 0.06, so main's pair dedupe folded them into one report. Each now has its own ink at opacity 0.2 (still a ghost by opacity), as the fixture's rule of one colour per case asks. `detect-fixture-json-low-contrast-borrowed-grounds-html` and `detect-fixture-text-low-contrast-borrowed-grounds-html` re-recorded from the merged binary and reviewed by hand: the same 16 findings, the four ghost words at their new colours.
 
+## Recorded 2026-10-26: live boot resolves PRODUCT.md and DESIGN.md through the shared context resolver
+
+In `live-boot-monorepo-no-git-from-root`, live's walk ends at `<WS>/website`
+because the fixture has no Git root. The walk finds neither context document,
+so live uses the shared resolver to find `PRODUCT.md` and `DESIGN.md` in `<WS>`.
+Boot now writes both paths to `website/.impeccable/live/roots.json` and reaches
+`config_missing`. The previous golden stopped at `context_missing`. The
+re-recorded golden captures this change. See [#1022](https://github.com/pbakaus/impeccable/issues/1022).
+
+The new `live-boot-context-dir-override` case covers the same fallback with
+`IMPECCABLE_CONTEXT_DIR`.
+
 ## Recorded 2026-10-28: hook cache keys name the finding, not its line (#1202)
 
 The design hook remembered a finding as `rule:line[:value]`, so a line inserted above it made it fresh again. It now keys a finding on its rule and value (or snippet) plus its occurrence among identical findings, top to bottom (`docs/CLI-CONTRACT.md`, `findingCacheKeys`), and the per-edit pass keeps the deferred keys a Stop pass already reported. The 27 `hook-*` cases whose workspace snapshot holds `.impeccable/hook.cache.json` were re-recorded from the binary and reviewed by hand: only the `findings` arrays inside that cache file changed (`side-tab:2` is now `side-tab:border-left: 4px solid #6366f1#1`). Stdout, audit lines and exit codes are byte-identical; the pending ack prints the same labels as before.
@@ -7351,6 +7421,12 @@ A relative file target given to `surface-brief` is now read from cwd and normali
 
 `comp-diff` fitted one whole-page shift and cropped every region from the shifted build, so a header that stayed put while the body moved was read from blank paper and scored `missing`. Each region is now read at the whole-page shift or at its own box, whichever scores higher, and its report entry records that choice as `offset` (`dx`, `dy`) (`docs/CLI-CONTRACT.md`, `comp-diff`). `comp-diff-json` and `comp-diff-no-spec` were re-recorded from the binary and reviewed by hand: no shift fits either fixture, so the only change is `"offset": {"dx": 0, "dy": 0}` after each region's `inkBox`. Scores, verdicts, ink boxes, stderr and exit codes are byte-identical. The goldens enforce these exact results; this is not an open-ended accepted delta.
 
+## Recorded 2026-11-03: inherited unitless line-height scales with the element's own font size (#1293)
+
+The static cascade (`crates/html/src/cascade/`) converted a unitless `line-height` to px on the element that declared it, so children inherited a px value computed from the parent's font size: 20px text under a 16px `line-height: 1.6` reported 1.28x where a browser renders 1.6x. The computed value of a unitless `line-height` is now the number. Lengths (`px`, `em`, `%`) still compute to px on the declaring element, and children inherit the px value. A unitless `line-height` declared before `font-size` on the same element was multiplied by the parent's font size, and is now multiplied by the element's own. `crates/html/src/quality.rs` and `crates/html/src/decorative_text.rs` are the only readers of the computed value, and both multiply the number by the element's own font size.
+
+`tight-leading.html` adds 3 should-flag rows (unitless inherited at 1.16, px inherited at 1.18, unitless declared at 1.22) and 3 should-pass rows (unitless inherited at 1.6 and 1.4, unitless declared at 1.4). `detect-fixture-text-tight-leading-html` and `detect-fixture-json-tight-leading-html` were re-recorded from the binary; the only golden change is the 3 new findings. Comparing the engine before and after the change across `tests/fixtures` and `demos` (321 HTML files), the only other changes are 2 false findings removed from `demos/landing-demo/index.html` (1.24x) and `demos/landing-demo/classic/index.html` (1.28x). `detect-dir-json-all-fixtures`, `detect-dir-text-all-fixtures`, `detect-dir-quiet-all-fixtures`, `detect-scope-type`, `detect-scope-layout-text`, `detect-scope-both`, `detect-no-advisory-json`, and `detect-no-advisory-text` already differ from their goldens as accepted deltas and were not re-recorded.
+
 ## Recorded 2026-11-09: detect --before and --kept compare a page's wiring (#1291)
 
 Paul's decision (2026-11-09): build `detect --before` and `--kept` as a static HTML wiring comparison that runs only on demand, so the design hook pays nothing (`docs/CLI-CONTRACT.md`, "Wiring check"). One golden changes, `detect-help`: the usage text gains the `--before` and `--kept` options, three exit-status lines for them, and two examples. Plain `detect` is otherwise untouched: the branch is taken only when one of the two flags is given. Three new cases were recorded from the binary and reviewed by hand over `tests/fixtures/wiring/before.html` and `after.html`. `detect-wiring-before-kept-rewrite` saves the inventory (19 wiring items, 3 content items; the snapshot pins the saved JSON and the self-ignoring `.gitignore`), rewrites the page, and runs `--kept` in text and JSON: 5 items missing (the renamed `email` field, the dropped hidden `csrf` field, the old `onclick` body, one of two links to `/`, the footer's `data-qa` hook), 4 new, the changed `h1` under content changes, exit 1. `detect-wiring-before-kept-unchanged` runs `--before --json` and then `--kept` on the same page through `./page.html` (exit 0, same inventory file). `detect-wiring-kept-no-inventory` runs `--kept` with nothing saved: exit 2 and the "run detect --before page.html first" error. Each case writes a `package.json`, so the staged workspace is the project root the inventories are kept under.
@@ -7358,6 +7434,10 @@ Paul's decision (2026-11-09): build `detect --before` and `--kept` as a static H
 ## Recorded 2026-11-09: a `background` shorthand with an image resets the fill (#964)
 
 The static cascade kept an earlier `background-color` when a later `background` shorthand named an image and no colour, so text was scored against a fill the browser never paints under the image. The shorthand now also resets `background-color` to transparent, beside the recorded `expandStaticDeclaration` (whose vectors are unchanged), and the hover pass ignores that implied reset while an image still paints on hover (the hover rule's own, or a resting image that outranks it). `background: url(...) currentColor` sets `currentColor` rather than a reset. `detect-fixture-json-declared-mockups-html` and `detect-fixture-text-declared-mockups-html` were re-recorded from the binary and reviewed by hand: the four `.shot` rows (`.frame { background: #ffffff }` overridden by `.shot { background: url(...) center / cover }`) no longer report `#f2f2f2`, `#f3f3f3`, `#f4f4f4` and `#f5f5f5` on `#ffffff`, so the text summary reads `22 anti-patterns found.` where it read 26; every other finding is byte-identical. `detect-fixture-json-low-contrast-shorthand-reset-html` and its text twin are new: they report the four should-flag rows (`#3a3a3a on #222222`, a shorthand that names its colour keeps it; `#404040 on #2a2a2a`, a later `background-color` wins back; `#404040 on #2b2b2b`, `background: url(...) currentColor` fills with the box's `color`; and a `:hover` `#ffffff on #ffffff` where an explicit `background-color: transparent` clears the fill) and nothing on the stale `#111111` or `#151515` fills or on the two hover image swaps, one of them under a resting `!important` image that still paints. The accepted-delta sweeps (`detect-dir-*-all-fixtures`, `detect-scope-*`, `detect-no-advisory-*`) were not re-recorded, since a re-record would also take in unrelated drift already on main; they lose the four `declared-mockups` findings and gain the new fixture's one at their next re-record.
+
+## Recorded 2026-11-12: detect --report-unused-ignores
+
+`impeccable detect --report-unused-ignores` scans as usual, then reports each inline ignore comment rule that waived no finding as a primary finding (`unused-ignore`, severity warning, name `Unused inline ignore`, `category` null). A multi-rule comment reports only the ids that matched nothing; a `*` waiver is listed only when it waived nothing at all. Advisory findings count as a use. The id is not a catalog rule, so `--list-rules` is unchanged and `ignoreRules` does not drop the finding. `--no-inline-ignores` or `--no-config` with it is `Error: --report-unused-ignores needs inline ignores enabled` and exit 1; `--help` and `--list-rules` still win. URL and `--cdp` scans accept the flag and report none, because they have no source text. `detect-help` gains the flag, the inline-ignores paragraph, and one example. New case `detect-unused-ignores`: `page.html` (a live file-level `side-tab` waiver beside a stale `bounce-easing` one), `brand.css` (a live `overused-font` on the same line as a stale `bounce-easing`, a stale next-line, and a live next-line), and `Quiet.tsx` (a file-level `*` on a clean component) produce four `unused-ignore` warnings and exit 2. Only ids a loaded rule answers to are judged, and `design-system-*` ids only when a design system loaded, so a reason word or a waiver for a rule that cannot run is never reported. The text and `--quiet` summary reads `N unused inline ignores found.` (or `M anti-patterns and N unused inline ignores found.`); without unused findings it is unchanged. Recorded from a release build of the binary and reviewed by hand. No golden other than `detect-help` moved.
 
 ## Recorded 2026-11-12: `impeccable context` prints the person's taste from a local copy
 
@@ -7406,6 +7486,296 @@ New cases, recorded from the binary and reviewed by hand. `SEEDED_WORLD` used to
 - `context-seeded-world`, `context-seeded-world-starter-css`, `context-seeded-world-starter-css-with-product`: SEEDED_WORLD still keeps ordinary builds inside the chosen world and forbids replacement on the agent's own initiative, but an explicit request from the person for a redesign or a different world overrides that instruction and routes to the redesign flow in reference/new-work.md. Only that directive sentence changes; exit codes, files, and the rest of the boot output stay unchanged.
 - On worlds/settled-world-roll the code-present and no-code `SEEDED_WORLD` variants both name the replacement door, a redesign whose direction roll passes `--replace-world`, after the explicit-request override; the three seeded-world goldens were re-recorded with it.
 
+## Recorded 2026-11-12: detect --sarif writes a SARIF 2.1.0 log
+
+`impeccable detect --sarif` prints one SARIF 2.1.0 log on stdout (`docs/CLI-CONTRACT.md`). `tool.driver` is impeccable at the engine version, `https://impeccable.style`, and one rule per antipattern that produced a result (catalog id, name, short description, help text, category). Each finding is a result: `warning` for a primary finding, `note` for an advisory, `error` when the rule's severity is error. Paths are relative to `GITHUB_WORKSPACE` when set, else cwd, with `uriBaseId` `%SRCROOT%`; `startLine` is omitted when the finding has no line. `partialFingerprints.primaryLocationLineHash` is left unset because `github/codeql-action/upload-sarif` fills it. A clean scan still writes the log with `results: []`, so code scanning can close alerts. `--json` with it is `Error: --sarif cannot be used with --json` and exit 1. `--github` and `--list-rules` are the same kind of conflict. `--help` still wins. Exit codes match a normal scan. `detect-help` gains the flag, an Output streams line, and one example. New cases: `detect-sarif` (a rounded side-tab card; the real finding has no line, so the result has no `region`), `detect-sarif-clean` (a CSS file with no findings, empty `results`), `detect-sarif-json` (the conflict). Recorded from the binary and reviewed by hand; no golden other than `detect-help` moved. `detect-sarif` and `detect-sarif-clean` mask `driver.version` to `<ENGINE>` (the log's own `"version": "2.1.0"` stays pinned) so a crate version bump does not move them. Each log also carries `runs[0].invocations`: one entry with `executionSuccessful` (`true` for both cases here; `false` with an error `toolExecutionNotifications` entry when a target could not be scanned, covered by the crate tests), so a partial log is not read as a clean scan. Re-recorded `detect-sarif` and `detect-sarif-clean` from the binary for that field and checked by hand; nothing else in them moved.
+
 ## Recorded 2026-11-14: two cases from main take the `detect --changed` detector line
 
 `context-taste-ready` and `context-seeded-world-starter-css-with-product` arrived from main after this branch changed the `MANUAL_DETECTOR_REQUIRED` line to name `detect --json --changed`. Both were re-recorded from the branch binary and reviewed by hand: only that one stdout line changes in each; exit, stderr and files are unchanged.
+
+## Recorded 2026-11-16: `context` carries a long DESIGN.md as a map and a long PRODUCT.md as whole sections
+
+A PRODUCT.md or DESIGN.md longer than 1,600 bytes is no longer pasted in full or replaced by `DOCUMENT_NOT_INLINED`. DESIGN.md arrives under `# DESIGN.md (map; full file: <path>)` as a map built by fixed code (frontmatter name, colours and font families, the North Star, each named rule's first sentence, each Do and Don't lead, mentioned files that exist, and a `Full:` line); PRODUCT.md arrives under `# PRODUCT.md (sections; full file: <path>)` as whole sections up to the budget (the title and first section, then the anti-references, then the rest in order while they fit), the names of the sections left out, and a `Full:` line (`docs/CLI-CONTRACT.md`, `context`, **Long documents**). Files within the budget are carried as written, so every other `context` golden is unchanged. Re-recorded from the binary and reviewed by hand.
+
+- `context-full-oversized-design`: the padded DESIGN.md (no frontmatter, rules or bullets) now reads `# DESIGN.md (map; full file: DESIGN.md)` and `Full: DESIGN.md (read a section when you need its detail)` in place of the `DOCUMENT_NOT_INLINED` pointer. Every other byte, the exit code and the files are unchanged.
+- `context-full-long-product` (new): a 2.3 KB PRODUCT.md is carried as its title, schema stamp, `## Platform` and `## Anti-references` sections, then `More sections: Users.` and the `Full:` line; the rest of the boot matches `context-full`.
+
+## Recorded 2026-11-16: `side-tab` reads every side bar, square from 2px and rounded at any width
+
+A left or right bar (a one-sided border, an x-only inset box-shadow, a full-height `::before` / `::after`) is `side-tab` on any box from 2px and on a box rounded at any corner at any width, whatever state its selector styles and whatever its colour (`docs/CLI-CONTRACT.md`, **`side-tab` reads every side bar**). Re-recorded from the binary and reviewed by hand with a decoded diff of every finding: no rule other than `side-tab` moved in any case, every finding added is a side bar of 2px or more or a 1px bar on a box with a radius above zero, and no hairline on a square box, frame or table grid line was added. Several older fixtures keep square, neutral, state and thin-on-rounded bars in their should-pass columns from the old rounded-card gate; those now report, as the decision asks.
+
+- `detect-fixture-{json,text}-astro-inset-shadow-stripe-astro`: the square, neutral (black, gray, dimgray, shorthand hex), current-colour, selected-state and 2px inset edges report.
+- `detect-fixture-{json,text}-border-baseline-html`, `-modern-color-borders-html`, `-named-color-borders-html`, `-linked-stylesheet-html`: square bars of 3px or more and 1px bars on rounded cards report; snippets keep the `border-left: Npx[ + border-radius: Rpx]` wording.
+- `detect-fixture-{json,text}-external-styles-css`: a neutral 4px left border reports.
+- `detect-fixture-{json,text}-pseudo-stripe-{css,html,vue}`: pseudo-element bars on square hosts, a neutral divider bar, a bar under a rounded stripe side, a timeline rail and a blockquote bar report.
+- `detect-fixture-{json,text}-side-accent-flat-vue`, `-side-accent-markup-square-{svelte,vue}`, `-side-accent-nested-{sass,scss,tsx}`, `-side-accent-producers-{css,html,jsx}`, `-side-accent-square-sheet-css`: square side accents in every producer report (the markup-square and square-sheet cases now exit 2).
+- `detect-fixture-{json,text}-side-tab-far-corners-html`: the thin cases are 1px now; a 1px bar on a box rounded along it or at one small far corner reports, a 1px bar on a square box or on corners with no vertical radius does not.
+- `detect-fixture-{json,text}-side-tab-status-rows-{html,svelte}`: selected, hover (read without its `:hover` in the static engine), neutral-token, data-state-selected and selected-wrapper rows report; the rounded row card reports from the row scan; the BEM row's logical border also reports as `border-left: 2px` from the borders check.
+- `detect-fixture-{json,text}-side-tab-stylesheet-forms-html`: square stylesheet forms report.
+- `detect-fixture-{json,text}-side-tab-every-variant-{html,css,svelte}` (new): every variant flags (a hover-only and a focus-within bar among them) and every control passes (a square hairline, a frame with a hairline of another colour on one side, a transparent edge, a CSS caret, a square band, a focus outline, a `td + td` grid line), including the pressed nav button whose radius sits on its base rule.
+- `legitimate-borders.html` lost the quote, nav, input, timeline and code-diff sections (they are side bars now and live in `side-tab-every-variant.html`); `should-pass.html`'s thin right border is 1px. Neither golden moved.
+
+## Recorded 2026-11-16: a square quote rule or code gutter is typography; the side-tab description names the fix
+
+A quote's rule (a `blockquote`, a box whose class names a quote) and a code line's gutter (inside a `pre`, `code` or `blockquote`, or a class naming a diff, a gutter or line numbers) on a square box are typography, not a side tab; rounded, they still report at any width (`docs/CLI-CONTRACT.md`, **`side-tab` reads every side bar**). The `side-tab` description now reads "A bar down one side of a box. Use a full border, a background tint, or a leading icon or label instead." in place of the old "use a subtler accent" text. The description was replaced in place in every golden that carried it; replayed against the binary, every one of those cases matched except the six below, which were re-recorded from the binary and reviewed by hand (only these `side-tab` findings move):
+
+- `detect-fixture-{json,text}-pseudo-stripe-html`: `blockquote::before` (a 4px rule on a square quote) no longer reports.
+- `detect-fixture-{json,text}-side-tab-every-variant-html`: the square quote moved to the passing controls (with a square diff gutter inside `pre`); the new rounded quote reports `border-left: 3px + border-radius: 8px`.
+- `detect-fixture-{json,text}-side-tab-every-variant-css`: a rounded `.f-quote-rounded` reports; a square `blockquote` rule and `pre .diff-add` gutter pass; the pressed nav item moves down a line.
+- `legitimate-borders.html` has its blockquote and code-diff sections back; its golden did not move (still no findings).
+
+## Recorded 2026-11-17: design drift is what DESIGN.md contradicts, not a commit count (REN-2129)
+
+`design-md-drift` counted commits under the visual source directories since DESIGN.md last changed; a count is a
+suspicion, not a contradiction. Two structural findings replace it: `design-md-dead-path` (a file DESIGN.md names is
+gone) and `design-md-color-drift` (a frontmatter colour none of the token files it names still contains). Dead paths also
+reach `context`'s CONTEXT_STALE through the boot findings (existence checks only); colour drift reads the token
+files, so only `doctor` runs it.
+
+- `doctor-design-drift`: the fixture is now a DESIGN.md naming a missing `src/Card.tsx` and a `gold` colour its
+  `styles/tokens.css` lacks, and the golden carries the two new findings instead of the 26-commit one.
+
+## Recorded 2026-11-17: the DESIGN.md map names `design-lookup` (REN-2129, S4)
+
+`context` follows a mapped DESIGN.md with one `Lookup:` line naming `design-lookup`, which prints one token,
+component or section with its file, so an agent never reads a whole file for one detail.
+
+- `context-compacted-design`: gains that line after the map's body.
+## Recorded 2026-11-17: this repo's DESIGN.md describes what ships here (REN-2129)
+
+DESIGN.md and `.impeccable/design.json` described the departed site's dark lacquer palette; they now describe the
+extension's paper-and-instruments tokens (`extension/shared/kinpaku.css`). Two detect cases scan a fixture from the
+repo root, so they read that palette.
+
+- `detect-unknown-flag`, `detect-config-cross-project`: `blinking-cursor.html`'s pure black, `#111` and its greys are
+  no longer in the palette, so they report as advisories beside `#33d17a`.
+
+## Recorded 2026-11-17: `side-tab` reports only on a rounded box
+
+Paul, 17 Nov: the rule is about a one-sided bar on a box with a border
+radius. A bar on a square box is fine at any width and was never the tell.
+This undoes the square-box half of the 2026-11-16 entry above and the quote
+and gutter carve-out, which only mattered on square boxes. Status stripes on
+table rows and cells (the row scan, #1133) are unchanged. Each golden was
+decoded and compared finding by finding: every finding that leaves is a
+`side-tab` on a square box, and the findings added are the rounded flag cases
+the every-variant fixtures now carry. The registry description now reads
+"A bar down one side of a rounded box. …", which is the only change in the
+other goldens listed.
+
+- `detect-fixture-*` (44 goldens): square-box `side-tab` findings dropped; `side-tab-every-variant.{html,css,svelte}` flag cases rounded and square pass cases added.
+- `detect-framework-next-modules-text`: the square sidebar bar no longer reports.
+- `detect-multifile-*`, `detect-framework-vite-json`, `detect-framework-next-tailwind-json`, `detect-framework-next-cssinjs-json`, `detect-github`, `detect-sarif`, `detect-list-rules*`, `detect-ignore-globstar-directory-boundary-json`, `hook-*`, `hbe-edit-projection`, `hbe-shell-cp`: the description wording only.
+
+## Recorded 2026-11-20: the static flush check reads clamp(), logical padding and centred labels (#1596, #1604, #1605)
+
+The file scan's `cramped-padding` flush shape read a padding it could not evaluate (`clamp()`, `calc()`) as 0px,
+never mapped `padding-inline-*` to a side, and saw no air around a label a flex row centres in its height. Each
+golden was decoded and compared finding by finding, then re-recorded from the binary, so the replay still compares
+them (no case id leads a line here): the only changes are below.
+
+- flush-against-border (`detect-fixture-json-flush-against-border-html`, `detect-fixture-text-flush-against-border-html`): `pass-segmented` no longer reports (its buttons centre their labels in the pill's 40px), 11 to 10.
+- stripe-child and overlay-positioning (`detect-fixture-json-stripe-child-html`, `detect-fixture-text-stripe-child-html`, `detect-fixture-json-overlay-positioning-html`, `detect-fixture-text-overlay-positioning-html`): `card-center` and `flex-center` centre one label in a 100px and a 120px box, so they report right/left instead of all sides.
+
+## Recorded 2026-11-20: `--wait` stops asking for reruns after 30 minutes on one hand (#1566)
+
+A harness that wakes the agent each time `--wait` exits paid a full turn per minute for as long as the decision page stayed open, overnight in the report. The detached server now records `startedAt` in its state file. When no answer has come and the later of the hand's and the state's `startedAt` is more than 30 minutes old, `--wait` prints `PENDING: ...` with the page URL and exits 5 in place of `WAITING` exit 3, telling the agent to tell the user and end its turn, then collect the answer with one `--wait` once the user says they picked. A re-roll (new hand) and a restarted server each restart the clock; a round with neither field (every existing case) is unchanged. New cases, recorded from the binary and reviewed by hand: `question-wait-pending-budget` (hand 31 minutes old, exit 5 `PENDING`), `question-wait-within-budget` (29 minutes, exit 3 `WAITING`), `question-wait-restarted-server-budget` (hand 31 minutes old, server started a minute ago, exit 3), `question-wait-rerolled-hand-budget` (server 31 minutes old, hand re-rolled a minute ago, exit 3).
+
+The `live-poll` timeout `_instructions` gains a generate-lane stop: after the third timeout in a row, tell the user the variants are still live and end the turn, so the printed line agrees with generate.md's cap. `live-daemon-server-status-poll-complete`: that one timeout line is the only change.
+
+## Recorded 2026-11-20: the live-poll timeout instruction pauses after three in a row (Refs #1566)
+
+A harness that wakes the agent on every exit paid a full turn per 10-minute timeout for as long as a live session sat idle. The `timeout` `_instructions` now tell the agent to stop polling after the third timeout in a row, tell the user the page is still live, and end the turn; the next `live-poll` collects whatever they did meanwhile. `live-daemon-server-status-poll-complete`: that one timeout line is the only change.
+
+## Recorded 2026-11-20: static HTML element findings carry their start tag's line (#1597)
+
+Every static-HTML finding reported `line: 0`, so a finding on a long single-file page had to be found by searching for its colour or class. Element-rule findings now carry the 1-based line their element's start tag opens on (`docs/CLI-CONTRACT.md`, **Finding object**); page-level static findings, design-system findings and browser findings are unchanged. The design hook folds a line-less page finding into the located copy it repeats (the page's glow, reported by both the element rule and the page pattern scan), so its occurrence keys and counts stay as they were. Each moved golden was re-recorded from the binary and compared with its old version after masking line numbers (`"line": N`, the text reporter's `line N: ` prefix, `--github`'s `,line=N`, the SARIF `region`, the hook's `- L<n>` prefix): 290 goldens are otherwise byte-identical, no finding with a non-zero line changed, and the reported lines were spot-checked against the fixture sources. The goldens were re-recorded, so the replay still compares them (no case id leads a line here). What moved:
+
+- SARIF (`detect-sarif`): the result gains `region.startLine: 1` (more than a line number).
+- Cursor denial (`hbe-html-engine`, more than a line number): the denial names `L1`, and its denial counter key reads `low-contrast:1` instead of `low-contrast:0`.
+- Every other moved case (`detect-fixture-{json,text}-*-html`, `detect-config-*`, `detect-design-blue-*`, `detect-hard-offset-shadow-*`, `detect-ignore-globstar-directory-boundary-json`, `detect-github`, `hook-edit-html-fresh`, `hook-config-max-findings-1`): line numbers only.
+
+## Recorded 2026-11-27: absolute CSS units resolve at 96px to the inch (#1142)
+
+`resolve_length_px` read `pt`, `pc`, `in`, `cm`, `mm` and `Q` as ems, so a print stylesheet's `15pt` was 15em: `oversized-h1` on a 15pt heading, `tight-leading` on a `line-height: 0.3in`. They now resolve at 1in = 96px = 72pt = 6pc = 2.54cm = 25.4mm = 101.6Q. `oversized-h1.html` gains three should-flag rows (60pt, 1.2in, 3cm; read as ems the inch and centimetre rows fell under the threshold) and four should-pass rows (30pt, 10mm, 40Q, 2.5pc; read as ems the first three flagged). `tight-leading.html` gains two should-flag rows (12pt over 15.5pt at 1.29x, 0.2in over 0.256in at 1.28x) and three should-pass rows (leading of 0.6cm, 0.25in and 16pt; read as ems the first two flagged at 0.60x and 0.25x). Re-recorded from the binary and reviewed by hand, each gaining exactly the new flag findings (three and two) and losing none, the rest moving by line number only: `detect-fixture-json-oversized-h1-html`, `detect-fixture-text-oversized-h1-html`, `detect-fixture-json-tight-leading-html`, `detect-fixture-text-tight-leading-html`. The directory sweeps and the scope and no-advisory cases also gain those five findings; they are accepted deltas the oracle does not compare. The URL engine measures computed px and reports the same two new `tight-leading` rows (`crates/browser/tests/text_geometry.rs`, 12 flag cases, was 10).
+
+## Recorded 2026-11-30: `context` names the account only while sign-in is offered (REN-2617)
+
+`context` ends with `ACCOUNT: signed in` or `ACCOUNT: not signed in` only while the account service offers sign-in (`impeccable_sign_in_offered` in its OAuth metadata; `docs/CLI-CONTRACT.md`, **Whether sign-in is offered at all**), so init's sign-in line never fires before launch. The oracle runs with `IMPECCABLE_NO_SIGN_IN_OFFER=1`: sign-in closed, as on production before launch, with no network read. The 82 context goldens that ended with `ACCOUNT: not signed in` were re-recorded from the binary (`record.mjs --bin context`, keeping only those 82). Decoded and compared with their previous versions, each differs only by that line; `context-full-oversized-design`, an accepted delta that prefix also re-records, was left as it was. The offered case is covered against the fake account service (`crates/cli/tests/account.rs`).
+
+## Recorded 2026-12-01: `detect --json` prints nothing when a scan did not run (#1713)
+
+A `--json` scan with no findings printed `[]` even when a target could not be scanned (a URL whose navigation timed out, a missing or unreadable file), so a consumer reading stdout took a scan that never ran for a clean one. With `hadOperationalFailure` and no findings, stdout is now empty, as in text mode; stderr and exit 1 are unchanged, and a partial scan with findings still prints them. Re-recorded from the binary and reviewed by hand, each differing only by its `stdout` going from `[]\n` to empty: `detect-missing-file-json`, `detect-unreadable-file-json`. New case, recorded from the binary and reviewed by hand: `detect-missing-file-with-clean-json` (a clean file next to a missing one, exit 1 with empty stdout; the release before this change printed `[]`).
+
+## Recorded 2026-12-02: `update` takes `--providers` (#1784)
+
+After a project install, `install` named any user-level copy at another version and sent the user to `npx impeccable update --user`, so a Claude Code install beside an old `~/.cursor/skills` copy, which Claude Code never reads, told them to update Cursor's. It now names only a copy in an installed provider's own folder, with the tool and a scoped command (`npx impeccable update --user --providers=claude`), which `update` now honours. Re-recorded from the binary and reviewed by hand, differing only by the new `--providers=<names>    Comma-separated harnesses to update` help line: `skills-update-help`. The corpus keeps installs out of harness dirs, so the install line has no golden; `crates/skills/tests/global_copy_warning_tests.rs` covers it and the scoped update.
+
+## Recorded 2026-12-02: the `--wait` timeout tells the agent to re-arm without messaging the user (#1788)
+
+A `--wait` that timed out printed only `run --wait --key K again`, and an agent re-armed it and messaged the user on every return ("You haven't chosen a look yet..."), so someone reading eight options for a few minutes got a nudge a minute. The WAITING line now reads `WAITING: no answer yet after ${N}s; the user is still deciding. Run --wait --key ${K} again without messaging them.`; the exit code, the warnings that follow it, and the 30-minute PENDING stop are unchanged. Re-recorded from the binary and reviewed by hand, each differing only by that stdout line: `question-wait-comp-sidecar-missing`, `question-wait-comp-stale`, `question-wait-hidden-tab-beat`, `question-wait-recorded-root`, `question-wait-render-check-once`, `question-wait-rerolled-hand-budget`, `question-wait-restarted-server-budget`, `question-wait-within-budget`.
+
+## Recorded 2026-12-02: a first roll's PRESENTATION block leads with the ask step (REN-2754)
+
+In the REN-2619 bench, GPT-6.2 builders asked one product question or none before the direction round, where every other builder asked two or three. Some took step 2's compact-confirmation exit; others rolled before asking, or read `new-work.md` through a shell that cut step 2 out of the middle. Step 2 now asks for two or three related questions with no confirmation exit, and every first `concept-seed` roll (direction or surface, full or degraded, every mode) prints `- Ask first: ...` as the first line of its PRESENTATION block, the way the block already carries the decision round past a cut read. A re-roll prints no ask line: it follows answers already given. Re-recorded from the binary and reviewed by hand, 16 goldens (`seed-degraded-surface`, `seed-direction-env-key`, `-local-unscoped`, `-replace-world`, the six `seed-mode-rules-*` cases, `seed-presentation-build-path-code`, `-local`, `seed-surface-local-compositions`, `-default-scope`, `-grain-flow`, `seed-surface-settled-world`): each gains that one line and nothing else. The re-roll cases are unchanged.
+
+## Recorded 2026-12-02: the per-edit pass stamps each edited file's mtime and content fingerprint (#1786)
+
+Stop discovery added any UI file modified in the session's window, so a chat that edited nothing reported the files a second chat in the same project had just edited. The per-edit pass now records the edited file's mtime as `mtimeMs` and an FNV-1a 64 of its bytes as `contentHash` in that file's cache entry, and discovery leaves out a file another session edited while its mtime and content both still match. A later write of any kind changes one or the other, so a shell write to a file another session edited earlier is still found, also when it lands in the same tick on a filesystem with coarse mtimes. Re-recorded from the binary (`record.mjs --bin hook-`, keeping only the cases that moved). Decoded and compared with their previous versions, each differs only by `"mtimeMs": <EPOCH>` and a `"contentHash"` on the files its session edited (the hash is of the fixture's content, so it is the same on every run): `hook-audit-log`, `hook-config-ignore-rule`, `hook-config-max-findings-1`, `hook-duplicate-event-scans-once`, `hook-edit-css-fresh`, `hook-edit-html-fresh`, `hook-edit-multiedit`, `hook-edit-tsx-fresh`, `hook-edit-write-tool`, `hook-env-quiet`, `hook-harness-codex-apply-patch`, `hook-harness-cursor-post-tool-use`, `hook-harness-cursor-shaped`, `hook-harness-forced-github`, `hook-harness-github-apply-patch`, `hook-harness-github-edit`, `hook-linked-sheet`, `hook-linked-sheet-ignored`, `hook-native-platform-ui-package`, `hook-native-platform-web-file`, `hook-session-codex-stop-decision`, `hook-session-grok-edit-then-stop`, `hook-session-hermes-stop-decision`, `hook-session-stop-active`, `hook-session-suppression-after-6`, `hook-session-two-sessions`, `hook-stop-baseline-import-only`, `hook-stop-baseline-new-finding`, `hook-stop-purple-heading-design-none`, `hook-stop-umbrella-cwd`. `hook-config-per-edit-all`, `hook-edit-html-image-cache` and `hook-session-fresh-then-pending-then-stop`, accepted deltas that prefix also re-records, were left as they were. The two-session case, the shell write after another session's earlier edit, and the shell write in the same mtime tick are covered in `crates/hook/tests/hook_tests.rs`.
+
+## Recorded 2026-12-03: rein in design hook token waste across sessions (REN-2921)
+
+Supersedes `#1786`'s `stop_discovery` mtime/content stamping by retiring filesystem Stop discovery altogether. Stop now scans only files this session actually edited (dropping filesystem discovery and co-scanned companion stylesheets that were never edited by this session, along with `[attribution unknown]` labels and banners), reports each `(file, rule, snippet)` finding at most once per session (only marking findings actually rendered after `maxFindings`/`maxChars` caps, silencing repeat pending acks, and backing per-session reported state, edited files, `designNoteShown`, and `footerShown` outside the shared 8-session LRU cache), skips `design-system-*` rules on non-UI files (tests, scripts, fixtures, native packages, non-UI packages, and plain `.ts`/`.js` files without rendered markup or CSS-in-JS), and trims the full and short triage footers. Re-recorded from the binary and reviewed by hand: 41 existing `hook-*` and `hbe-*` goldens (trimmed triage footers, silent repeat edits in `hook-session-fresh-then-pending-then-stop` and `hook-session-suppression-after-6`, no `[attribution unknown]` or unedited companion stylesheet in Stop, removal of `#1786`'s `mtimeMs`/`contentHash` stop-discovery stamps, and deterministic project-relative `reportedFindings` hashes in `.impeccable/hook.cache.json`) plus two new cases (`hook-stop-session-only-no-discovery`, `hook-design-system-skips-non-ui`).
+
+## Recorded 2026-12-04: `context` names a paid plan (REN-3035)
+
+A signed-in Pro or Team person gets one `PLAN: pro` or `PLAN: team` part in the boot, after the directives and before `YOUR_TASTE` and the documents, only while sign-in is offered, read from `<account dir>/plan`, the stored state and the kept sign-in offer with no network (`docs/CLI-CONTRACT.md`, **`context` names a paid plan**). Free, signed out, sign-in closed, or a missing or lapsed copy prints nothing, so every existing golden is unchanged: the shared invocation environment keeps `IMPECCABLE_NO_SIGN_IN_OFFER=1`. Four new cases stage an isolated home for a loopback account service nothing listens on, with a recorded sign-in and no credential: `context-plan-pro`, `context-plan-team`, `context-plan-free` and `context-plan-sign-in-closed`. Recorded from the binary and read by hand: the Pro and Team goldens differ from `context-empty`'s boot by that one part, and the Free and closed ones carry no `PLAN:` at all. The downgrade, sign-out, lapse and background-read paths are covered against the fake account service (`crates/cli/tests/account.rs`, `crates/account/src/plan_hint.rs`).
+
+## Recorded 2026-12-04: the decision page draws plain cards (REN-3035)
+
+Product decision (maintainer, 2026-12-04): the page `serve-question` serves is for someone choosing a look, so each card is a picture, a label, one sentence and one button, and the page no longer draws declined cards, spec lines, the card back, the register buttons or the build-path switch. The payload schema, validation and answers are unchanged. `question-schema` re-recorded from the binary and reviewed by hand: only the note's sentences that described that drawing changed (hero as captioned art on a card with no other picture; declined cards not drawn; the canon card last, or a button under the cards; the card as picture, label and thesis; the sketch shown as written in the large view; the wireframe as the card's picture; no register buttons, the steer arriving as words; no switch for `buildPath.toggle`, and a code-led round's comp not drawn). The raise-line and salience-parity sentences are gone with what they described. Every authoring and enforcement sentence is as it was.
+
+## Recorded 2026-12-07: printed command templates single-quote their values (#1841)
+
+Commands the engine prints for the agent put page, repository and free-form text in double quotes, where a shell still expands `$` and backticks. The placeholders are now single-quoted, and real values go through `literal_arg` (`docs/CLI-CONTRACT.md`, `_instructions` templates). 46 goldens re-recorded from the binary and compared word by word with their previous versions. `context-openai-key` now names `--prompt-file <prompt.txt>` where it printed `--prompt "..."`; in the others only quote characters moved. The 39 `hook-*` and `hbe-*` cases change `"<value>"`, `"<why>"` and `"*"` in the full footer, `build-phase-start-status` and `build-phase-approved-comp-edited` change `"<its first words>"`, `live-daemon-server-status-poll-complete` changes `"Short reason"`, `live-generate-local-verdicts` changes `"<visible text>"`, and `context-full-many-briefs` and `context-monorepo-target-a-many-briefs` print a plain project root without quotes.
+
+## Recorded 2026-12-07: the static scan resolves `rem` against the root font size (#1845)
+
+The static HTML engine read every `rem` as 16px, so a page with `html { font-size: 62.5% }` was measured at 1.6 times its real text size and `tiny-text` missed 11px copy, while a 125% root had readable 14px text reported as 11.2px. `fontSize`, `letterSpacing` and `lineHeight` now resolve `rem` against the `<html>` element's computed font size (16px on the root itself and on pages with no root size), so the static scan and the URL scan agree. `resolve_length_px` is unchanged. New cases, recorded from the binary and read by hand: `detect-fixture-json-tiny-text-root-font-size-html` and `detect-fixture-text-tiny-text-root-font-size-html`, four `tiny-text` findings (11px, 11.5px, 9px, 11px) and five passes under a 62.5% root, which the URL scan reports identically. Main reports none of the four. `detect-dir-json-all-fixtures`, `detect-dir-text-all-fixtures`, `detect-dir-quiet-all-fixtures`, `detect-scope-type`, `detect-scope-both`, `detect-no-advisory-json` and `detect-no-advisory-text` pick up the same four findings from the new fixture. They were not re-recorded here: on main they already differ from the engine on entries unrelated to this change (for example the `side-tab` description and the `line` of `astro-inset-shadow-stripe.astro`), so a re-record would carry that drift into this diff. No other fixture's findings change.
+
+## Recorded 2026-12-07: `context` drops its own bookkeeping (REN-3109)
+
+Every `context` call spent tokens on bookkeeping the agent doesn't act on. Three parts shrink, and every marker name stays the same. `RESOLVED_CONTEXT` is one line of JSON without `surfaceBriefCandidates`, because the surface brief part already lists them. `SURFACE_CONTEXT_AVAILABLE` lists each candidate as `- <primaryTarget> (also <related>)` (a brief with no target as a file to read directly), in place of pretty-printed JSON with slugs and brief paths, and points at `surface-brief list` when there are more than 12. `CONTEXT_STALE` is one line, and only `auto` and `product-deprecated-*` findings keep their summary and fix: the agent is told never to list the others, and doctor owns them. Re-recorded from the binary (`record.mjs --bin context`), keeping the 80 goldens whose stdout changed. The ten accepted-delta context cases were left as they were. Each golden was decoded and checked against its previous version by a script. Exit codes, stderr, files and every other part are unchanged. In `RESOLVED_CONTEXT`, the JSON equals the old object without `surfaceBriefCandidates` (82 parts). Each `CONTEXT_STALE` keeps its trailer and its findings' ids and paths (18 parts). Each surface list names the old candidates' targets in the same order (6 parts). `context-full-many-briefs` and `context-monorepo-target-a-many-briefs` keep the omitted line.
+
+## Recorded 2026-12-07: opting out of telemetry costs nothing (REN-3177)
+
+Decision (Loop answers 01a25207 and 01a25209): an opt-out still gets catalog worlds and the boot update check; only the choice ping and what it needs stay off. The agent notice no longer says opting out turns off world building and auto updates. Re-recorded from the binary and read by hand: `context-telemetry-notice`, differing only by the `TELEMETRY_NOTICE` line, whose quoted notice drops `That also turns off world building and auto updates` and now ends `If you'd rather opt out, just tell me (details at impeccable.style/privacy).` Because an opt-out no longer means offline, the shared invocation environment now sets `IMPECCABLE_OFFLINE=1` beside `DO_NOT_TRACK=1`, which skips the roll request and the update check; `degradedEnv` and the `context-update-*` cases clear it so they still exercise the unreachable loopback host. No other golden moved (`seed` and `context` replayed).
+
+## Recorded 2026-12-07: the free CLI never pitches Pro (REN-3177)
+
+Product decision (Paul, 7 Dec, intent-20261207T193941Z-5ebb7326): Impeccable must never feel freemium, so the free CLI names no plan and asks for no sign-in it doesn't need. Re-recorded from the binary. `cli-help` gains the `foundations` row, which is a free local command no longer hidden as Pro. The Pro commands leave help for good; `impeccable pro` lists them once sign-in is open. `status-signed-out-*` say `Not signed in. Detection and the skill work without an account.` on one line, with no login push and no Pro line. `setup-status-default` and the three `critiques-*` status cases say `on; nothing is sent while you're signed out.` instead of claiming this machine reports. Exit codes, stdout elsewhere and files are unchanged.
+
+## Recorded 2026-12-07: Loop is offered in Antigravity again (REN-3139)
+
+Loop answer 01a24f0a: Loop comes back to Antigravity with a background wait. Loop's helper waits without holding agy's TUI, and it wakes agy through its permission prompt (a new `PreToolUse` `run_command` → `permit` hook). Stop drops to 30 s, because it never holds now. Antigravity rejoins `FULL_LIFECYCLE`. Re-recorded from the binary and read by hand: `harnesses-catalog` (Antigravity's `loop.offered` turns `true`; nothing else moves), and `loop-help` and `loop-unknown-verb` (the connect usage line names `claude|codex|antigravity`; nothing else moves).
+
+`harnesses-catalog` re-recorded once loop-mac named the first Loop with the background wait: Antigravity's `wakes.since` is `0.2.6` (it was the `0.2.3` placeholder). Nothing else in the golden moved.
+
+## Recorded 2026-12-07: Loop's line tells the agent to start Live's designer (REN-2916)
+
+Paul (intent-20261207T220739Z-ffa42a9d): Live's designer starts itself; people never run `impeccable designer`. The loop switch's line, which Loop installs in each agent's rule file and Claude's session hook carries, gains one sentence: "If you start a dev server for a local site the person wants to iterate on, run impeccable designer, or better, have a dedicated sub-agent run it and take their design requests through Loop." `switches-catalog` is re-recorded, and only that line moved. The previous wording stays an alias, so an existing block still reads as `loop` and gets the new line on its next write. pristine's `src/agents/catalog.json` re-syncs from `impeccable switches --catalog` once this ships.
+
+## Recorded 2026-12-07: TASTE_APPLY only when directions are skipped and Taste is settled (REN-3182)
+
+Paul: directions are skipped only when both hold, and by default he goes wide. The new `context-taste-apply` case (skip-directions on, a settled Taste, an `apply` line in the cache) prints `TASTE_APPLY: <apply>` right after `TASTE_SETTLED`, before the `YOUR_TASTE` block. The apply line never joins that block. With either condition missing there is no `TASTE_APPLY`, which `context-taste-settled` and `context-how-we-build-*` already pin unchanged; a unit test covers all four combinations.
+
+## Recorded 2026-12-07: the DESIGN.md map carries components and type sizes (REN-3109)
+
+From pristine-design-system's REN-3109 design-system study (verdict on REN-3109, comment 4cf54b7d). With the map, agents reused a bespoke system's components no more often than without context, and never called `design-lookup`. The map now carries a capped `Components (N):` line and `Type sizes:`, and keeps `## Rules` bullets. The map cap goes from 2,400 to 2,800 bytes (about 100 tokens). The line cap stays at 280 bytes; the Components line keeps to its own 360-byte budget. `design-lookup` indexes components written in DESIGN.md, and the `Lookup:` line says when to run it. In the study this was cheaper per session overall. No committed golden changed except `context-compacted-design`, which is an accepted delta and keeps its frozen golden.
+
+## Recorded 2026-12-08: Loop is offered in Cursor again (REN-2916)
+
+So Live works for Cursor users. Cursor's `stop` hook holds while Loop waits, and Loop's helper wakes the open conversation with Cursor's `followup_message`. `harnesses-catalog` is re-recorded: Cursor's `loop.offered` turns `true` and `wakes.since` is `0.2.6` (it was `0.2.0`), the Loop its lifecycle walk passes on. Nothing else moved.
+
+## Recorded 2026-12-08: Foundations names what doesn't apply (REN-3206)
+
+New cases `foundations-library` and `foundations-library-json`: a Rust CLI repository. Its web-app, interface, migrations and deploy items used to show as `· … (not checked)` rows that could never apply. They now print as one line per reason (`Not applicable here (no web app): …`), and `--json` carries them as `notApplicable: [{id, why}]`, never also in `items`. No existing golden changed.
+
+## Recorded 2026-12-08: trim `context` boot directives, move `IMAGE_TOOLS` to image writes, and gate by `--command` (REN-2929)
+
+Follow-up to `cli/context-lean` trimming the remaining high-cost boot prose and eliminating per-boot `which`/`where` subprocess spawns: `probe_image_tools` now scans `PATH` in-process and prints `IMAGE_TOOLS` on `generate-image` and `embed-prompt` writes instead of on every `context` boot (`skill/reference/visualize.md` updated to match); `BUILD_PATH_DEFAULT`'s boot essay moves into `RESOLVED_CONTEXT.buildPath` (and `RESOLVED_CONTEXT` omits null/default optional keys); `IMAGE_GEN_AVAILABLE`, `AUTONOMY_DIRECTIVE_CHECK`, and `SUBAGENT_AUTHORIZATION` are tightened into full sentences (keeping `'Visualizing a direction before building it measurably strengthens the result.'` verbatim in both boot and `concept-seed`'s `PRESENTATION` block) and gated by `--command`; `NO_PRODUCT_MD`, `SEEDED_WORLD`, `MANUAL_DETECTOR_REQUIRED`, `INCUMBENT_WORLD_UNDOCUMENTED`, `WORLD_DISCOVERY_REQUIRED`, and `CONTEXT_STALE`'s trailer are tightened into compact full sentences. Re-recorded from the binary and verified by script + hand inspection: 94 existing goldens (85 `context-*`, 5 `embed-*`, 4 `genimg-*`) with zero changes to exit codes, stderr, or files (saving 82,473 bytes / -30.0% across the 85 `context-*` goldens on top of `cli/context-lean`; accepted-delta cases left untouched), plus 6 new goldens (`context-openai-key-with-build-path`, `context-openai-key-no-product`, `context-command-polish`, `context-command-critique`, `context-command-overdrive`, `seed-presentation-openai-key`).
+
+## Recorded 2026-12-08: design health leaves the CLI (REN-3177)
+
+Paul (Loop card 01a253ec): design health is removed from the CLI. The `health` verb, its `health.json` setting, scan counts sent to `/cli/v1/health/scans`, the scan a sign-in made of its repository and the refresh after a saved critique are gone. DESIGN.md sync stays, switched only by the `design` upload kind, and its renewal verb is renamed `health-design-refresh` → `design-refresh`. The four `health-design-{on,off,invalid,missing}` cases and goldens are deleted with the verb. `health-design-refresh-signed-out` and `-invalid` become `design-refresh-signed-out` and `-invalid`; their goldens are byte-identical (empty output, exit 0 and 1), moved, and replayed from the binary. New case, recorded from the binary and read by hand: `health-removed` (`health on` → `Unknown command: "health"` and the help pointer on stderr, exit 1). No other golden moved (`cli`, `setup`, `status`, `critiques`, `detect-fixture`, `detect-config` and `detect-scope` replayed from the binary, 0 failing).
+
+## Recorded 2026-12-08: the Foundations results upload leaves the CLI (REN-3177)
+
+Paul (Loop card 01a25422): Foundations uploads go too. A full `detect` and `impeccable foundations` no longer send `POST /cli/v1/foundations`; the `foundations` upload kind, `nextToFix` in `detect --json` and the `Next to fix:` line go with it. `impeccable foundations` prints exactly as before. No golden moved: the corpus has no signed-in scan and no `foundations` case (`design-refresh`, `health`, `cli`, `setup`, `status`, `critiques`, `detect-fixture`, `detect-config` and `detect-scope` replayed from the binary, 0 failing).
+
+## Recorded 2026-12-08: the `foundations` verb leaves the CLI
+
+Foundations is now a feature of GitHub-connected repositories in the app, matching the skill removal (#1979). The `foundations` CLI verb and `crates/cli/src/foundations*` are removed while `crates/foundations-scan` stays in the workspace for host-side scans. The `foundations-library` and `foundations-library-json` cases and goldens are deleted with the verb. `cli-help` is re-recorded from the binary without the `foundations [path]` row; new case `foundations-removed` (`impeccable foundations` -> `Unknown command: "foundations"` and the help pointer on stderr, exit 1) is recorded from the binary and read by hand. No other golden moved.
+
+## Recorded 2026-12-08: Antigravity pre-allows Impeccable MCP tools
+
+`impeccable loop connect` now writes `"mcp(impeccable/*)"` into `<root>/antigravity-cli/settings.json`'s `permissions.allow` for Antigravity (matching Codex and Cursor), managed through `crates/agents` `mcp_approvals` and removed cleanly on disconnect. `harnesses-catalog` is re-recorded from the binary: Antigravity's `loop.approvesTools` flips from `false` to `true`. Nothing else moved.
+
+## Recorded 2026-12-08: `impeccable loop connect --upgrade|--check --json` upgrades or checks hooked folders
+
+`impeccable loop connect --upgrade|--check [--agent claude|codex|antigravity|cursor] [--json]` runs an upgrade-only pass (`--upgrade`) or a read-only dry run (`--check` / `--upgrade --check`) over every config folder that already carries Loop hooks, skipping folders without Loop hooks untouched, never rewriting `mcpServers` or rule files, and printing plain CLI release `cliVersion`, `loopVersion`, and per-folder `{agent, path, had, added, skipped, reason?, error?}`. `impeccable loop update` reruns the same upgrade-only pass after updating Loop. Re-recorded from the binary and reviewed by hand: `loop-help` and `loop-unknown-verb` (gaining the `impeccable loop connect --upgrade|--check` usage line; nothing else moves), plus three new cases: `loop-connect-upgrade-bad-args-json` (all platforms; pins `{ok: false, cliVersion, error}` on invalid flag combinations), `loop-connect-check-json` (macOS; pins read-only `--check` reporting `had`/`added`/`skipped` while leaving both settings files untouched), and `loop-connect-upgrade-json` (macOS; pins `--upgrade` reporting `had`/`added`/`skipped` with `.claude/settings.json` upgraded and `.claude-other/settings.json` untouched).
+
+## Recorded 2026-12-09: Loop's line tells the agent to keep `designer --wait` running beside its dev server (REN-2916)
+
+Paul's 9 Dec redirect: nothing starts an agent on the person's computer. The agent that starts a dev server connects itself as Live's designer by keeping a background `impeccable designer --wait` running. The loop switch's sentence now reads: "In Claude Code or Antigravity, when you start a dev server for a web app the person wants to iterate on, also run npx impeccable designer --wait in the background; do what it prints, then run it again." `switches-catalog` was re-recorded from the binary and read by hand. Only that sentence moved.
+
+Then, on Paul's decision (Loop answer 01a2593c-b5bc-701e-a214-8b9b657009c6) that Keep works only where the background wait wakes the agent, the sentence names its harnesses: "In Claude Code or Antigravity, when you start a dev server …". `switches-catalog` was re-recorded.
+
+## Recorded 2026-12-09: neutral `LOOP_ROUND` wording for capability-gated late pictures (REN-3105)
+
+`loop.post` now gates post-first late pictures on `_meta.latePictures: true` from the server's `tools/list`, switching `round`'s description between shoot-first and post-first. `context`'s `LOOP_ROUND` part is neutral across both flows: "Write the payload first, then follow the round field of loop.post in place of serve-question --start." `context-plan-pro` and `context-plan-team` were re-recorded from the binary (`node tests/oracle/record.mjs --bin=<absolute path to target/release/impeccable> context-plan`) and read by hand. Only that sentence moved. The negative cases, `context-plan-free` and `context-plan-sign-in-closed`, are unchanged: they print no `PLAN:` and no `LOOP_ROUND`.
+
+## Recorded 2026-12-09: `context` emits `FOUNDATIONS_CONNECT` for paid accounts in plain folders
+
+When a signed-in Pro or Team account runs `context` inside a folder without a GitHub repository, `context` emits `FOUNDATIONS_CONNECT: <app-home>/-/connect` right after `PLAN` so the world-builder guidance points at the account's own app origin (production or staging) with the one step to connect Foundations. `context-plan-pro` and `context-plan-team` both stage a signed-in paid account in a plain temporary folder, so both goldens were re-recorded from the binary and reviewed line by line: only the `FOUNDATIONS_CONNECT: https://app.impeccable.style/app/-/connect` paragraph was added between `PLAN` and `LOOP_ROUND`. `context-plan-free`, `context-plan-signed-out`, and all other `context-*` cases did not move (99 pass, 0 fail).
+
+## Recorded 2026-12-09: Cursor renamed to Grok Build (`.grok` to Grok Build TUI)
+
+Per Paul (Loop answer `01a259a1-5c32-7b0d-b099-79f73ec13238`), customer-facing mentions of Cursor now read Grok Build, and the `.grok` terminal companion reads Grok Build TUI (all `.cursor/` and `.grok/` detection, paths, CLI flags, and internal ids stay unchanged). Re-recorded from the binary and reviewed by hand: `harnesses-catalog` (`cursor.label` → `Grok Build`, `grok.label` → `Grok Build TUI`), `doctor-cursor-gate-json`, `doctor-cursor-gate-fix`, `live-generate-local-verdicts`, and `live-poll-help`. Nothing else moved.
+
+## Recorded 2026-12-10: `loop connect --upgrade` wires Claude Code's user-level `SessionStart` hook
+
+Because Claude Code is now strictly hook-only for How we build and Loop lines, `spec(io, &target, helper)` includes the standalone `SessionStart` hook (`IMPECCABLE_HOOK_HARNESS=claude '<launcher>' hook`, timeout 5) in `settings.json` alongside Loop's hooks and `#2010`'s `PostToolUse` (`Bash`) `designer-hook`. `loop-connect-upgrade-json` was re-recorded from the binary and reviewed line by line: stdout, stderr, exit code, and `.oracle-home/.claude-other/settings.json` are byte-identical, and `.oracle-home/.claude/settings.json` adds only those two entries.
+
+## Recorded 2026-12-10: `hover-layout-shift` browser-engine detector rule
+
+Adds the URL-only browser rule `hover-layout-shift` (63rd rule, category `quality`, scope `layout`), which forces `:hover` and `:focus` via CDP and flags controls whose box, siblings, or ancestors shift on hover/focus (while staying quiet on `transform`, color, shadow, and outline changes, and never running in static HTML or edit-hook scans). Re-recorded from the binary and reviewed line by line: `detect-list-rules`, `detect-list-rules-json`, and `detect-list-rules-quiet` (adding only the `hover-layout-shift` entry and bumping the rule count from 62 to 63), plus new static regression case `detect-hover-layout-shift-static` confirming static `detect` on `tests/fixtures/hover-layout-shift/states.html` emits no `hover-layout-shift` finding.
+
+## Recorded 2026-12-13: `live-poll --data-file` for safe Windows Apply payloads (#1841)
+
+Added `--data-file <path>` to `impeccable live-poll --reply` so structured JSON Apply replies never need shell-quoted double quotes under `impeccable.cmd` on Windows. Re-recorded `live-poll-help` and the four `live-poll-reply-*` usage-error goldens (plus the six `context-*` goldens including `context-command-overdrive` updated for literal quoting / `--prompt-file`) from the binary and verified by hand that only the new `--data-file` option and quoting changes moved.
+
+## Recorded 2026-12-13: stop silent `telemetry: true` write; ask once at World Builder (#2003)
+
+Removed `TELEMETRY_NOTICE`'s silent `"telemetry": true` auto-write in `impeccable context` and moved the one-time usage-data question to World Builder's first `concept-seed` roll (with zero telemetry sent until the person explicitly answers yes, while keeping catalog worlds and update checks available on opt-out). Re-recorded `cli-help`, `context-telemetry-notice`, and `seed-usage-question-unanswered` from the binary and reviewed each by hand.
+
+## Recorded 2026-12-13: remove `AUTONOMY_DIRECTIVE_CHECK` and `SUBAGENT_AUTHORIZATION` from `context` (#1836)
+
+Removed `AUTONOMY_DIRECTIVE_CHECK` and `SUBAGENT_AUTHORIZATION` completely from `crates/context/src/context_cli.rs` so `impeccable context` never emits harness-override or subagent-authorization instructions (product-interview and sub-agent flows live in the skill reference files and honor harness behavior directly). Re-recorded the 89 affected `context-*` goldens from the binary and verified programmatically and by hand that only those two directive blocks were removed; exit codes, stderr, files, and all other stdout lines are unchanged.
+
+## Recorded 2026-12-13: `world` existing-design notice adds unattended backup guidance
+
+When `impeccable world <id>` finds an existing `DESIGN.md`, its non-destructive stdout message now appends unattended replacement guidance (`If running unattended with no question tool to confirm replacing <file>, copy the previous file to DESIGN.md.before-world first and disclose it in the final report.`). Re-recorded `world-refuses-docs-design` from the binary and reviewed line by line (`<IMPECCABLE>` normalization matches `next_step::command`); stderr, exit code, and `docs/DESIGN.md` are unchanged.
+
+## Recorded 2026-12-14: `loop listen` adds `--wait-one`, `--item`, `--session`, and `--timeout` (#2161)
+
+Added four new oracle cases (`loop-listen-help`, `loop-listen-once-wait-one`, `loop-listen-bad-timeout`, `loop-listen-bad-item`) in `tests/oracle/cases/loop-listen.mjs` pinning the `impeccable loop listen` usage output and flag validation for `--item`, `--session`, `--wait-one`, and `--timeout` with no network. Recorded from the binary and reviewed by hand; no existing goldens changed.
+
+## Recorded 2026-12-14: opencode joins offered Loop harnesses; blocking-only MCP clients re-gated
+
+opencode's `plugin/impeccable-loop.ts` (`client.session.promptAsync` on `session.idle`) passed live non-blocking wake verification, so `opencode` is now in `FULL_LIFECYCLE` alongside Claude Code, Codex, Antigravity, and Grok Build, and `impeccable mcp` re-gates Loop tools to harnesses with proven non-blocking wake (or explicit `IMPECCABLE_LOOP_WAKE=1` alongside `impeccable loop listen`). Re-recorded `harnesses-catalog` from the binary and reviewed by hand: only `opencode.loop.offered` changed from `false` to `true`; nothing else moved.
+
+## Recorded 2026-12-14: `loop listen` adds `--wake-codex` and `--codex-thread`
+
+Added `--wake-codex` and `--codex-thread <id>` to `impeccable loop listen` so remote or off-Mac Codex CLI sessions can be woken non-blocking via `codex queue --thread <id> --message ...`. Re-recorded `loop-listen-help` (adds the two options to usage output) and added two new oracle cases (`loop-listen-wake-codex-missing-thread`, `loop-listen-bad-codex-thread`); all goldens were reviewed by hand and no other goldens changed.
+
+## Recorded 2026-12-11: per-harness Loop lines keep `designer --wait` in Claude Code and Antigravity only
+
+`agent_block` now supports per-harness switch lines (`HARNESS_LINES`), so the background `npx impeccable designer --wait` sentence is emitted only for Claude Code (its session hook) and Antigravity (`~/.gemini/GEMINI.md`), while Codex, opencode, Grok Build, and the base `CATALOG` entry carry the plain Loop line. The earlier shared `"In Claude Code or Antigravity, ..."` wording moves to `ALIASES` so existing blocks are rewritten per harness on connect/refresh and removed cleanly on disconnect. `switches-catalog` was re-recorded from the binary and reviewed by hand; only the `"loop"` switch's `"line"` moved back to the base Loop sentence.
+
+## Recorded 2026-12-15: `detect --element` single-element measurement
+
+Added `impeccable detect --element <selector>` to measure one rendered element's target size (root box and visible interactive children), WCAG 2.1 text contrast runs (with ancestor opacity group compositing), and `:focus-visible` / `:focus` indicator changes via CDP `CSS.forcePseudoState` in one command (for URL / local HTML file targets or `--cdp`). Re-recorded `detect-help` (gains the `--element` option and example line only) and added four flag-surface oracle cases (`detect-element-missing-value`, `detect-element-no-target`, `detect-element-conflict`, `detect-element-fix-conflict`); every golden was reviewed by hand and no other goldens changed.
+
+## Recorded 2026-12-15: `DESIGN.md` sidecar content fingerprints and `design-sidecar stamp` (#846)
+
+Sidecar freshness now checks a recorded SHA-256 content fingerprint (`designMdFingerprint`, `lf-v1` CRLF-to-LF normalization) in `.impeccable/design.json` stamped by `impeccable design-sidecar stamp [--target <path>]`, falling back to legacy mtime comparison in both boot and doctor when no supported fingerprint is present so existing unstamped projects stay quiet and doctor and boot agree. Added 8 new oracle cases (`design-sidecar-help`, `design-sidecar-no-source`, `design-sidecar-missing-target`, `design-sidecar-stamp`, `design-sidecar-target-short-workspace`, `design-sidecar-target-unknown`, `design-sidecar-checkout`, `design-sidecar-source-edited`) recorded from the binary and reviewed by hand. Re-recorded `hook-design-system-skips-non-ui` from the binary and reviewed by hand: only the stale sidecar notice sentence on step 3 moved from `DESIGN.md is newer than .impeccable/design.json.` to `The design-system sidecar may be out of date with DESIGN.md.`; no other existing golden changed.
+
+## Recorded 2026-12-01: detect --gitlab writes a GitLab Code Quality report
+
+`impeccable detect --gitlab` prints one GitLab Code Quality report on stdout (`docs/CLI-CONTRACT.md`): a JSON array, one object per finding. `description` is `<antipattern>: <description> (<snippet>)`, `check_name` is the antipattern id, `severity` is `major` for a primary finding (`info` for an advisory; a catalog severity of `warning` would be `minor`), `location.path` is relative to `CI_PROJECT_DIR` when set, else cwd, and `location.lines.begin` is the line or `1`. `fingerprint` is the first 32 hex characters of SHA-256 over the length-prefixed rule, that path and the whitespace-collapsed snippet, the same identity design health uses, so a moved line is not a new finding. A clean scan writes `[]`, which is what lets a merge request resolve findings that were fixed; a scan that did not run and found nothing writes nothing, as `--json` does (#1713), so it cannot resolve them. `--json`, `--github`, `--sarif` and `--list-rules` with it are exit 1. `--help` still wins. Exit codes match a normal scan. `detect-help` gains the flag, an Output streams line, and one example. New cases: `detect-gitlab` (a rounded side-tab card), `detect-gitlab-clean` (a CSS file with no findings, stdout `[]`), `detect-gitlab-json` (the conflict). Recorded from the binary and reviewed by hand; no golden other than `detect-help` moved.
+
+## Recorded 2026-12-16: direction rounds name the sketch when there is no picture tool
+
+A direction round with no image generation (no OPENAI_API_KEY and no built-in image tool, as in Claude Code) printed a comps line that spoke only to image generation, and new-work-world.md called a page of palette chips and facts complete, while new-work.md and the serve-question schema already said image-less rounds use HTML sketches. Agents reached sketches only by finding those other lines. The PRESENTATION block's direction comps line now goes on: without image generation, every card but the declined challengers, canon included, carries an HTML sketch of the requested surface as the person's real page, in that card's own palette, type and material, written after serving in the same reading order. The sketch shape is one shared string now, filled into every comps line, so the four lines that name it cannot drift. new-work-world.md and the contract say the same. Re-recorded from the binary and reviewed by hand, 13 goldens, each gaining that one sentence and nothing else: seed-degraded-safer, seed-direction-env-key, seed-direction-local-reroll, -reroll-bolder, -reroll-safer, -unscoped, seed-direction-replace-world, seed-direction-settled-reroll-bolder, seed-mode-rules-persuade, -experience, seed-presentation-openai-key, plus seed-direction-local and seed-roll-record-worlds, which sat behind earlier entries here and now match the binary again (they also pick up the earlier ask-first line). Code-led, surface and single-card degraded rounds are unchanged.

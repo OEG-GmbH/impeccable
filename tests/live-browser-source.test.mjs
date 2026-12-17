@@ -8,6 +8,99 @@ const SOURCE = readFileSync(join(process.cwd(), 'skill/scripts/live-browser.js')
 const PENDING_DOCK_POSITION_SOURCE = SOURCE.match(/function positionPendingDock\(\) \{[\s\S]*?\n  \}/)?.[0] || '';
 const CAPTURE_AND_EMIT_SOURCE = SOURCE.match(/async function captureAndEmit\([\s\S]*?\n  \}/)?.[0] || '';
 
+describe('component preview remount parameters', () => {
+  it('offers a refresh for stale sidecars without claiming timestamp ordering', () => {
+    const source = SOURCE.match(/function renderStaleHint\([^]*?\n  \}/)?.[0];
+    assert.ok(source);
+    const render = runInNewContext(`(${source})`, {
+      document: { createElement: () => ({}) },
+      IMPECCABLE_COMMAND: 'impeccable',
+    });
+    assert.match(render().innerHTML, /may be out of date/);
+    assert.match(render().innerHTML, /to refresh the sidecar/);
+    assert.doesNotMatch(render().innerHTML, /DESIGN\.md is newer/);
+  });
+
+  it('persists the generation phase for a Svelte session', () => {
+    const source = SOURCE.match(/function saveSession\(\) \{[\s\S]*?\n  \}/)?.[0];
+    assert.ok(source);
+    let saved;
+    const context = {
+      currentSessionId: 'ab12cd34', APP_ROOT: '/app', state: 'GENERATING',
+      selectedAction: 'polish', selectedCount: 3, expectedVariants: 3, arrivedVariants: 1,
+      visibleVariant: 1, currentSourceFile: 'Card.svelte', currentPreviewFile: 'manifest.json',
+      currentPreviewMode: 'svelte-component', location: { pathname: '/', hash: '', search: '' },
+      paramsCurrentValues: { space: 23 }, parameterGenerationState: 'ready', generationPhase: 'first_reviewable',
+      sessionOrigin: null, insertPlaceholderSnapshot: null, pickedAnchorSnapshot: null, pickedAnchorViewportTop: null,
+      sessionState: { saveSession(value) { saved = JSON.parse(JSON.stringify(value)); } },
+    };
+    runInNewContext(`${source}\nsaveSession()`, context);
+    assert.equal(saved.generationPhase, 'first_reviewable');
+    assert.equal(saved.previewMode, 'svelte-component');
+    assert.equal(saved.paramValues.space, 23);
+  });
+  for (const framework of ['svelte', 'vue']) {
+    for (const deferred of [false, true]) {
+      for (const scenario of ['fresh', 'restore', 'same', 'switch', 'restore-other-session', 'restore-other-variant']) {
+        it(`mounts ${framework} with real saved parameter helpers (deferred=${deferred}, scenario=${scenario})`, async () => {
+          const source = SOURCE.match(/async function mountSvelteComponentVariant\([^\n]*\) \{[\s\S]*?\n  \}/)?.[0];
+          assert.ok(source);
+          const anchor = { values: { space: 8 } };
+          let mounted = false;
+          const frames = [];
+          const context = {
+            svelteComponentSession: {
+              sessionId: 'ab12cd34',
+              manifest: { previewMode: `${framework}-component`, componentExtension: framework }, mountTargetEl: {},
+              mountedVariant: scenario === 'same' ? 1 : scenario === 'switch' ? 2 : 0, propValues: {},
+            },
+            currentSessionId: 'ab12cd34', visibleVariant: 1, keptParamValues: null,
+            paramsCurrentValues: scenario === 'same' || scenario === 'switch' ? { space: 23 } : {},
+            selectedElement: {}, state: 'CYCLING',
+            componentModuleCandidates: (_manifest, path) => [path],
+            makeFrozenAnchor: value => value,
+            loadSvelteRuntime: async () => ({ mount() { mounted = true; return {}; } }),
+            importFirstReachable: async ([url]) => {
+              assert.equal(url, `/v1.${framework}`);
+              return { url, mod: { default: {} } };
+            },
+            getMountedSvelteComponentAnchor: () => mounted && !deferred ? anchor : null,
+            removeSvelteComponentVariantStyle() {}, syncCyclingControls() {},
+            isSvelteInsertManifest: () => false, applyOriginalAttrsToSvelteAnchor() {},
+            parseVariantParams: () => [{ id: 'space', kind: 'range', min: 4, max: 32 }],
+            applyParamValue(target, param, value) { target.values[param.id] = value; },
+            requestAnimationFrame: fn => frames.push(fn),
+            reportVariantMounted() {}, mountErrorState: null, console,
+          };
+          const helpers = ['rememberSavedParamValues', 'keptParamValuesForVisibleVariant', 'isValidSavedParamValue', 'applySavedParamValues'].map(name => {
+            const helper = SOURCE.match(new RegExp(`function ${name}\\([^\\n]*\\) \\{[\\s\\S]*?\\n  \\}`))?.[0];
+            assert.ok(helper, `missing production helper: ${name}`);
+            return helper;
+          }).join('\n');
+          const mount = runInNewContext(`${helpers}\n${source}\nmountSvelteComponentVariant`, context);
+          if (scenario.startsWith('restore')) {
+            context.savedSession = {
+              id: scenario === 'restore-other-session' ? 'other-session' : context.currentSessionId,
+              visible: scenario === 'restore-other-variant' ? 2 : 1,
+              paramValues: { space: 23 },
+            };
+            runInNewContext('rememberSavedParamValues(savedSession)', context);
+          }
+          assert.equal(await mount(1), true);
+          assert.equal(mounted, true);
+          if (deferred) assert.equal(anchor.values.space, 8, 'wait for the mounted anchor before restoring edits');
+          context.getMountedSvelteComponentAnchor = () => anchor;
+          for (const frame of frames) frame();
+          const retainsEdits = scenario === 'same' || scenario === 'restore';
+          assert.equal(anchor.values.space, retainsEdits ? 23 : 8);
+          if (retainsEdits) assert.equal(context.paramsCurrentValues.space, 23);
+          if (scenario.startsWith('restore-other-')) assert.equal(context.keptParamValues, null);
+        });
+      }
+    }
+  }
+});
+
 describe('live-browser source contracts', () => {
   it('does not checkpoint a generation before captureAndEmit creates its session', () => {
     for (const name of ['handleGo', 'handleInsertCreate']) {
@@ -15,6 +108,74 @@ describe('live-browser source contracts', () => {
       assert.ok(body);
       assert.doesNotMatch(body, /sendCheckpoint\('generate_started'\)/);
     }
+  });
+
+  it('leaves the steer input empty on a steer timeout, never asks to resend it, and confirms its late steer_done (#1566)', () => {
+    const fns = ['scheduleSteerAwaitTimeout', 'steerTimeoutMessage', 'settleSteer', 'maybeCompleteSteer']
+      .map((name) => SOURCE.match(new RegExp(`function ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n  \\}`))?.[0]);
+    assert.ok(fns.every(Boolean));
+    const ctx = {
+      clearSteerAwaitTimer() {}, setTimeout: (fn) => fn(), STEER_AWAIT_TIMEOUT_MS: 1,
+      steerPendingMessage: 'make it bigger', steerTimedOutIds: new Set(),
+      unlockSteerChat(opts) { ctx.opts = opts; ctx.steerRequestId = null; },
+      sendSteerCheckpoint() {},
+      showToast(text) { ctx.toast = text; },
+    };
+    runInNewContext(fns.join('\n'), ctx);
+    for (const [id, queued, polling] of [['s1', true, true], ['s2', false, false]]) {
+      Object.assign(ctx, { steerLocked: true, steerRequestId: id, steerQueuedBehindGeneration: () => queued, agentPollingConnected: polling });
+      runInNewContext(`scheduleSteerAwaitTimeout('${id}')`, ctx);
+      assert.equal(ctx.opts.restoreMessage, '');
+      assert.doesNotMatch(ctx.toast, /send it again/i);
+    }
+    for (const id of ['s1', 's2']) {
+      assert.equal(runInNewContext(`maybeCompleteSteer({ type: 'steer_done', id: '${id}', message: 'done ${id}' })`, ctx), true);
+      assert.equal(ctx.toast, `done ${id}`);
+    }
+  });
+
+  it('settles a timed-out steer by id, records its real outcome, and leaves a newer steer locked (#1715)', () => {
+    const fns = ['scheduleSteerAwaitTimeout', 'steerTimeoutMessage', 'settleSteer', 'unlockSteerChat', 'maybeCompleteSteer']
+      .map((name) => SOURCE.match(new RegExp(`function ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n  \\}`))?.[0]);
+    assert.ok(fns.every(Boolean));
+    const noop = () => {};
+    const ctx = {
+      setTimeout: (fn) => fn(), STEER_AWAIT_TIMEOUT_MS: 1, PAGE_CHAT_COLLAPSED_W: '104px',
+      steerTimedOutIds: new Set(), steerQueuedBehindGeneration: () => true, agentPollingConnected: true,
+      pageChatEl: { dataset: {}, style: {}, setAttribute: noop, removeAttribute: noop },
+      pageChatInput: null, pageChatVoiceBtn: null, pageChatHint: null, pageChatDotsEl: null, pageChatQueueHintEl: null,
+      pageChatExpandedWidth: () => '320px', touchPrimary: () => false,
+      clearSteerAwaitTimer: noop, syncGlobalBarExpandedLabels: noop, syncPageChatChrome: noop,
+      syncPageChatFocusRing: noop, syncPageChatFocus: noop, focusPageChatInput: noop, preparePageChatInputForTyping: noop,
+      checkpoints: [],
+      sendSteerCheckpoint(id, reason) { ctx.checkpoints.push(`${id}:${reason}`); },
+      showToast(text) { ctx.toast = text; },
+    };
+    runInNewContext(fns.join('\n'), ctx);
+    const submit = (id) => Object.assign(ctx, { steerLocked: true, steerRequestId: id, steerPendingMessage: `msg ${id}` });
+
+    submit('s1');
+    runInNewContext(`scheduleSteerAwaitTimeout('s1')`, ctx);
+    submit('s2');
+    assert.equal(runInNewContext(`maybeCompleteSteer({ type: 'error', id: 's1', message: 'boom' })`, ctx), true, 'a late error for s1 is consumed');
+    assert.equal(ctx.steerLocked, true, 's2 stays locked');
+    assert.equal(ctx.steerRequestId, 's2');
+    assert.equal(ctx.steerPendingMessage, 'msg s2');
+    assert.match(ctx.toast, /boom/);
+    assert.deepEqual(ctx.checkpoints, ['s1:steer_timed_out', 's1:steer_error'], 'the timeout is not logged as the outcome');
+
+    ctx.checkpoints.length = 0;
+    runInNewContext(`scheduleSteerAwaitTimeout('s2')`, ctx);
+    assert.equal(runInNewContext(`maybeCompleteSteer({ type: 'steer_done', id: 's2', message: 'done s2' })`, ctx), true);
+    assert.deepEqual(ctx.checkpoints, ['s2:steer_timed_out', 's2:steer_done'], 'a late success is logged as steer_done');
+    assert.equal(runInNewContext(`maybeCompleteSteer({ type: 'steer_done', id: 's2' })`, ctx), false, 'each id settles once');
+  });
+
+  it('points the person at their agent, never at a CLI the install may not put on PATH (#1705)', () => {
+    const literals = SOURCE.match(/'(?:[^'\\\n]|\\.)*'/g) || [];
+    assert.ok(literals.length > 100);
+    assert.deepEqual(literals.filter((s) => /\bimpeccable live-poll\b/.test(s)), []);
+    assert.equal(literals.filter((s) => s.includes('ask your agent to resume live mode')).length, 3);
   });
 
   it('picks the nearest pickable ancestor of a too-small hover but never leaves the live chrome (#1297)', () => {
@@ -1044,8 +1205,13 @@ describe('live-browser source contracts', () => {
     );
     assert.match(
       SOURCE,
-      /hasProjectContext = !!msg\.hasProjectContext;[\s\S]{0,700}?if \(liveFirstRun && !liveBarHiddenByHelper\) \{[\s\S]{0,300}?\} else if \(!hasProjectContext && !liveBarHiddenByHelper\) showToast\(/,
+      /hasProjectContext = !!msg\.hasProjectContext;[\s\S]{0,700}?if \(liveFirstRun && !liveBarHiddenByHelper\) \{[\s\S]{0,300}?\} else if \(!hasProjectContext && !liveBarHiddenByHelper && takeContextNotice\(\)\) showToast\(/,
       'the lane\'s quiet chrome also skips the "No PRODUCT.md" notice, which would send the user to init',
+    );
+    assert.match(
+      SOURCE,
+      /function takeContextNotice\(\) \{\s*if \(contextNoticeShown\) return false;\s*contextNoticeShown = true;\s*try \{\s*if \(localStorage\.getItem\(CONTEXT_NOTICE_KEY\)\) return false;\s*localStorage\.setItem\(CONTEXT_NOTICE_KEY, '1'\);/,
+      'the "No PRODUCT.md" notice shows once per browser, and once per page when storage is blocked',
     );
     assert.match(
       SOURCE,
@@ -1895,5 +2061,59 @@ describe('Pending dock after Rollback', () => {
     const click = runInNewContext(`${SOURCE.match(/async function onPendingRollbackClick\(\) \{[\s\S]*?\n  \}/)[0]}\nonPendingRollbackClick`, context);
     await click();
     assertNormalDock(context);
+  });
+});
+
+describe('Global bar labels', () => {
+  // Catches hover widening the centred bar again (clicks meant for Pick landed on
+  // Insert), and active labels left collapsed after a Steer request finishes.
+  it('never widens on hover and restores active labels when Steer unlocks', () => {
+    assert.doesNotMatch(SOURCE, /globalBarEl\?*\.\??matches\(':hover'\)|syncGlobalBarExpandedLabels\(true|applyGlobalBarLabelState\(true/);
+    const unlock = SOURCE.match(/function unlockSteerChat\(opts\) \{[\s\S]*?\n  \}/)?.[0] || '';
+    assert.match(unlock, /syncGlobalBarExpandedLabels\(\)/);
+  });
+
+  // Auto-focusing the collapsed 104px Steer pill must not show the 28px Send
+  // button while empty, or the "Steer…" placeholder clips to "St".
+  it('keeps Steer Send hidden while collapsed and empty, and shows it once expanded or typed', () => {
+    const fn = SOURCE.match(/function syncPageChatSendButton\(\) \{[\s\S]*?\n  \}/)?.[0];
+    assert.ok(fn);
+    const input = { value: '' };
+    const btn = { style: {}, disabled: false, title: '' };
+    const ctx = {
+      pageChatSendBtn: btn,
+      pageChatInput: input,
+      steerLocked: false,
+      pageChatExpanded: false,
+      pageChatPalette: () => ({ accent: '#f4b41a', hairline: '#333' }),
+      C: { ink: '#111' },
+      activeElementDeep: () => input,
+    };
+    const sync = runInNewContext(`${fn}\nsyncPageChatSendButton`, ctx);
+
+    // Collapsed and empty (even while focused): Send stays hidden.
+    sync();
+    assert.equal(btn.style.display, 'none');
+    assert.equal(btn.disabled, true);
+
+    // Expanded while empty: Send is visible but disabled.
+    ctx.pageChatExpanded = true;
+    input.value = '';
+    sync();
+    assert.equal(btn.style.display, 'inline-flex');
+    assert.equal(btn.disabled, true);
+
+    // Collapsed with text: Send is visible and enabled.
+    ctx.pageChatExpanded = false;
+    input.value = 'tighter';
+    sync();
+    assert.equal(btn.style.display, 'inline-flex');
+    assert.equal(btn.disabled, false);
+
+    // Locked while a Steer run is in flight: Send stays hidden.
+    ctx.pageChatExpanded = true;
+    ctx.steerLocked = true;
+    sync();
+    assert.equal(btn.style.display, 'none');
   });
 });

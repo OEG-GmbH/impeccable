@@ -35,7 +35,7 @@ system, it writes nothing and tells you how to merge.
   --print   Print the seed as JSON instead of writing it (its DESIGN.md is in
             design_md), to merge into the design system you have.
 
-Needs an Impeccable account (impeccable login). Some worlds need Pro.
+Part of Impeccable Pro and Team: `impeccable pro` says what they add.
 ";
 
 /// The seed's DESIGN.md carrying `world: "<id>"` in its frontmatter, the line
@@ -73,6 +73,30 @@ fn with_world_line(design_md: &str, id: &str) -> Option<String> {
     (impeccable_context::context::seeded_world(Some(&out)).as_deref() == Some(id)).then_some(out)
 }
 
+/// The seed as both writing and `--print` hand it over: DESIGN.md naming its
+/// world, and the sidecar's `seededFrom` naming its source. An agent that
+/// replaces an existing design system with `--print` output gets the same
+/// files a fresh seed writes, so the next roll settles on this world.
+fn seeded(mut seed: Seed) -> Option<Seed> {
+    seed.design_md = with_world_line(&seed.design_md, &seed.id)?;
+    seed.sidecar.insert(
+        "seededFrom".into(),
+        serde_json::json!({ "world": seed.id, "name": seed.name }),
+    );
+    Some(seed)
+}
+
+/// `--print`: the seed as one JSON line.
+fn printed(seed: &Seed) -> String {
+    let out = serde_json::json!({
+        "id": seed.id,
+        "name": seed.name,
+        "design_md": seed.design_md,
+        "sidecar": seed.sidecar,
+    });
+    format!("{out}\n")
+}
+
 /// A catalog id: lowercase letters, digits and single dashes. It goes into a
 /// URL path, so nothing else is allowed through.
 fn valid_id(id: &str) -> bool {
@@ -83,6 +107,124 @@ fn valid_id(id: &str) -> bool {
         && !id.starts_with('-')
         && !id.ends_with('-')
         && !id.contains("--")
+}
+
+/// Safe `application/x-www-form-urlencoded` query bytes for `/v1/worlds/roll`.
+fn valid_roll_query(qs: &str) -> bool {
+    !qs.is_empty()
+        && qs.len() <= 1024
+        && qs.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'=' | b'&' | b'%' | b'+' | b'-' | b'.' | b'_' | b'*')
+        })
+}
+
+/// Authenticated worlds roll (`GET <issuer>/v1/worlds/roll?<qs>`) for a signed-in
+/// session so Pro users receive Pro worlds on standard `impeccable concept-seed`
+/// rounds.
+///
+/// Security invariants:
+/// - Skips immediately when `IMPECCABLE_API_URL` is explicitly set (custom host
+///   override), so callers fall through to anonymous `{IMPECCABLE_API_URL}/roll`
+///   without ever sending a Bearer token to an overridden API host.
+/// - Refuses `impeccable.style` / `www.impeccable.style` as an account host and
+///   requires `session.state.issuer == account.issuer` plus `Client`'s same-origin
+///   check and `redirects(0)` so Bearer tokens only ever go to the session's issuer.
+/// - Uses non-interactive bounded session loading (never pops a Keychain modal
+///   during an agent run) and detached renewal bounded by `deadline`, so a slow
+///   refresh never exhausts the fallback window or interrupts token rotation.
+///   Any error or refusal returns `None` so `concept-seed` falls back cleanly
+///   to anonymous `https://impeccable.style/api/roll`.
+pub fn roll(
+    env: &std::collections::HashMap<String, String>,
+    query_string: &str,
+    client_header: &str,
+    telemetry_off: bool,
+    deadline: std::time::Instant,
+) -> Option<serde_json::Value> {
+    roll_with_renew(
+        env,
+        query_string,
+        client_header,
+        telemetry_off,
+        deadline,
+        |env, account, started, budget| {
+            crate::session::renew_for_upload_env(env, account, started, budget, "design-refresh")
+        },
+    )
+}
+
+fn roll_with_renew(
+    env: &std::collections::HashMap<String, String>,
+    query_string: &str,
+    client_header: &str,
+    telemetry_off: bool,
+    deadline: std::time::Instant,
+    renew: impl FnOnce(
+        &std::collections::HashMap<String, String>,
+        &Account,
+        std::time::Instant,
+        std::time::Duration,
+    ) -> Option<Session>,
+) -> Option<serde_json::Value> {
+    if env
+        .get("IMPECCABLE_API_URL")
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        return None;
+    }
+    if !valid_roll_query(query_string) {
+        return None;
+    }
+    let account = Account::from_env(env).ok()?;
+    let host = url::Url::parse(&account.issuer)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
+    if matches!(host.as_deref(), Some("impeccable.style" | "www.impeccable.style")) {
+        return None;
+    }
+    // Never create a lock file on disk for a signed-out user.
+    let store_dir = crate::store::Store::new(&account).dir().to_path_buf();
+    if matches!(
+        std::fs::symlink_metadata(store_dir.join("state.json")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    ) {
+        return None;
+    }
+    let started = std::time::Instant::now();
+    let budget = deadline.saturating_duration_since(started);
+    if budget.is_zero() {
+        return None;
+    }
+    let session = Session::load_for_upload_waiting(&account, budget)?;
+    if session.state.issuer != account.issuer {
+        return None;
+    }
+    let original = session.state.clone();
+    let session = if session.existing_access_token().is_none() {
+        let fresh = renew(env, &account, started, budget)?;
+        if !fresh.matches_upload(&original) || fresh.state.issuer != account.issuer {
+            return None;
+        }
+        fresh
+    } else {
+        session
+    };
+    let token = session.existing_access_token()?;
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        return None;
+    }
+    let mut headers: Vec<(&str, &str)> = Vec::with_capacity(2);
+    if !client_header.is_empty() {
+        headers.push(("X-Impeccable-Client", client_header));
+    }
+    if telemetry_off {
+        headers.push(("X-Impeccable-Telemetry", "off"));
+    }
+    let url = format!("{}/v1/worlds/roll?{query_string}", account.issuer);
+    crate::http::Client::with_deadline(&account, remaining)
+        .get_json_with(&url, Some(token), &headers)
+        .ok()
 }
 
 #[derive(Debug)]
@@ -182,8 +324,10 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
             .map(|value| std::path::PathBuf::from(jsp::resolve(&cwd, &[value])));
         if !design_root.starts_with(&root) && configured.as_ref() != Some(&design_root) {
             let folder = relative(&design_root);
+            let world_cmd = crate::next_step::command(&io.env, &format!("world {id}"));
+            let print_cmd = crate::next_step::command(&io.env, &format!("world {id} --print"));
             io.err(&format!(
-                "PRODUCT.md is in {folder}. A seed in this workspace would hide that PRODUCT.md, and a seed beside it would apply to every workspace. Run impeccable world {id} from the folder that holds PRODUCT.md to seed the whole repository, or run impeccable world {id} --print and save it where it belongs.\n"
+                "PRODUCT.md is in {folder}. A seed in this workspace would hide that PRODUCT.md, and a seed beside it would apply to every workspace. Run {world_cmd} from the folder that holds PRODUCT.md to seed the whole repository, or run {print_cmd} and save it where it belongs.\n"
             ));
             return 1;
         }
@@ -192,8 +336,9 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
             .or_else(|| existing(&root).map(|found| relative(&root.join(found))))
             .or_else(|| resolved.design_path.as_deref().map(|found| relative(Path::new(found))));
         if let Some(found) = found {
+            let print_cmd = crate::next_step::command(&io.env, &format!("world {id} --print"));
             io.out(&format!(
-                "{found} already exists, so nothing was written. To merge this world into it, run impeccable world {id} --print and fold its DESIGN.md into yours.\n"
+                "{found} already exists, so nothing was written. To merge this world into it, run {print_cmd} and fold its DESIGN.md into yours. If running unattended with no question tool to confirm replacing {found}, copy the previous file to DESIGN.md.before-world first and disclose it in the final report.\n"
             ));
             return 0;
         }
@@ -207,7 +352,7 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
     };
     let answer =
         Session::load(&account).and_then(|mut s| s.get(&format!("/cli/v1/worlds/{id}/seed")));
-    let mut seed = match answer {
+    let seed = match answer {
         Ok(v) => match parse(&id, &v) {
             Some(seed) => seed,
             None => {
@@ -216,30 +361,21 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
             }
         },
         Err(e) => {
-            io.err(&failure(&id, &e));
+            io.err(&failure(&id, &e, &io.env));
             return 1;
         }
     };
+    // Checked before anything is written or printed: a seed that cannot name
+    // its world would leave every later roll dealing catalog worlds and palettes.
+    let Some(seed) = seeded(seed) else {
+        io.err(&format!(
+            "The DESIGN.md your Impeccable account sent for {id} can't record which world it came from, so nothing was written. Update the Impeccable CLI and try again.\n"
+        ));
+        return 1;
+    };
     if print {
-        let out = serde_json::json!({
-            "id": seed.id,
-            "name": seed.name,
-            "design_md": seed.design_md,
-            "sidecar": seed.sidecar,
-        });
-        io.out(&format!("{out}\n"));
+        io.out(&printed(&seed));
         return 0;
-    }
-    // Checked before anything is written: a seed that cannot name its world
-    // would leave every later roll dealing catalog worlds and palettes.
-    match with_world_line(&seed.design_md, &seed.id) {
-        Some(md) => seed.design_md = md,
-        None => {
-            io.err(&format!(
-                "The DESIGN.md your Impeccable account sent for {id} can't record which world it came from, so nothing was written. Update the Impeccable CLI and try again.\n"
-            ));
-            return 1;
-        }
     }
     match write(&root, &design_root, &seed) {
         Ok(()) => {
@@ -251,7 +387,7 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
             let design = relative(&design_root.join("DESIGN.md"));
             let sidecar = relative(&root.join(".impeccable/design.json"));
             out.push_str(&format!(
-                "Wrote {design} and {sidecar}.\nNext: ask your agent for your next page, like /impeccable craft a pricing page. It builds in {name}.\n"
+                "Wrote {design} and {sidecar}.\nNext: ask your agent for your next page, like /impeccable design a pricing page. It builds in {name}.\n"
             ));
             io.out(&out);
             0
@@ -259,8 +395,9 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         Err(Exists(found)) => {
             let base = if found == "DESIGN.md" || found == "DESIGN.json" { &design_root } else { &root };
             let found = relative(&base.join(found));
+            let print_cmd = crate::next_step::command(&io.env, &format!("world {id} --print"));
             io.out(&format!(
-                "{found} already exists, so nothing was written. To merge this world into it, run impeccable world {id} --print and fold its DESIGN.md into yours.\n"
+                "{found} already exists, so nothing was written. To merge this world into it, run {print_cmd} and fold its DESIGN.md into yours. If running unattended with no question tool to confirm replacing {found}, copy the previous file to DESIGN.md.before-world first and disclose it in the final report.\n"
             ));
             0
         }
@@ -373,22 +510,26 @@ fn css_color(v: &str) -> Option<(u8, u8, u8)> {
     Some((enc(lin[0]), enc(lin[1]), enc(lin[2])))
 }
 
-fn failure(id: &str, e: &SessionError) -> String {
+pub(crate) fn failure(id: &str, e: &SessionError, env: &std::collections::HashMap<String, String>) -> String {
+    let run = crate::next_step::run_login(env);
     use crate::http::ApiError;
     match e {
         SessionError::NotSignedIn => {
-            "Using a world needs your Impeccable account. Run impeccable login, then try again.\n".into()
+            format!("Using a world needs your Impeccable account. {run}\n")
         }
         SessionError::Expired | SessionError::Api(ApiError::Status { status: 401, .. }) => {
-            "Your sign-in expired. Run impeccable login, then try again.\n".into()
+            format!("Your sign-in expired. {run}\n")
         }
-        SessionError::Api(ApiError::Status { status: 403, code })
+        SessionError::Api(ApiError::Status { status: 403, code, .. })
             if code.as_deref() == Some("insufficient_scope") =>
         {
-            "Using a world needs a fresh sign-in. Run impeccable login, then try again.\n".into()
+            format!("Using a world needs a fresh sign-in. {run}\n")
         }
         SessionError::Api(ApiError::Status { status: 403, .. }) => {
-            format!("The world {id} needs Pro. {}\n", crate::pro::PRICING)
+            format!(
+                "The world {id} comes with Impeccable Pro and Team: `{}` says what they add.\n",
+                crate::next_step::command(env, "pro")
+            )
         }
         SessionError::Api(ApiError::Status { status: 404, .. }) => format!(
             "No world has the id {id}. Copy the id from the world in the Impeccable worlds catalog.\n"
@@ -572,7 +713,7 @@ impl Dir {
     }
 }
 
-/// Writes the sidecar, then DESIGN.md, each create-new inside a held
+/// Writes DESIGN.md, then the sidecar, each create-new inside a held
 /// directory handle, so a file that appeared since the check (or a symlink
 /// planted in its place, or a swapped `.impeccable`) is never followed or
 /// replaced. Whatever this run created is removed again when a later step
@@ -581,13 +722,8 @@ fn write(root: &Path, design_root: &Path, seed: &Seed) -> Result<(), WriteError>
     if let Some(found) = existing(design_root).or_else(|| existing(root)) {
         return Err(Exists(found));
     }
-    let mut sidecar = seed.sidecar.clone();
-    sidecar.insert(
-        "seededFrom".into(),
-        serde_json::json!({ "world": seed.id, "name": seed.name }),
-    );
     let mut sidecar_bytes =
-        serde_json::to_vec_pretty(&sidecar).map_err(|e| Failed(e.to_string()))?;
+        serde_json::to_vec_pretty(&seed.sidecar).map_err(|e| Failed(e.to_string()))?;
     sidecar_bytes.push(b'\n');
     let top = Dir::root(root)?;
     // Walk each local component from the pinned project root. Passing a
@@ -608,13 +744,16 @@ fn write(root: &Path, design_root: &Path, seed: &Seed) -> Result<(), WriteError>
         local_dir.as_ref().unwrap()
     };
     let dir = top.child(".impeccable")?;
-    dir.create("design.json", ".impeccable/design.json", |f| {
-        f.write_all(&sidecar_bytes)
-    })?;
-    if let Err(e) = design_dir.create("DESIGN.md", "DESIGN.md", |f| {
+    // DESIGN.md first: the boot's staleness check reads a DESIGN.md newer than
+    // its sidecar as edited since the sidecar was written, so a sidecar
+    // written first made every fresh seed report design-sidecar-stale.
+    design_dir.create("DESIGN.md", "DESIGN.md", |f| {
         f.write_all(seed.design_md.as_bytes())
+    })?;
+    if let Err(e) = dir.create("design.json", ".impeccable/design.json", |f| {
+        f.write_all(&sidecar_bytes)
     }) {
-        dir.remove("design.json");
+        design_dir.remove("DESIGN.md");
         return Err(e);
     }
     Ok(())
@@ -648,6 +787,20 @@ mod tests {
             std::fs::read_to_string(root.join("DESIGN.md")).unwrap(),
             "mine"
         );
+    }
+
+    #[test]
+    fn a_fresh_seed_is_never_read_as_a_stale_sidecar() {
+        // Catches (pristine-foundations, 7 Dec): the sidecar written before
+        // DESIGN.md, so the first boot after `impeccable world <id>` reported
+        // design-sidecar-stale and sent the person to doctor.
+        let root = std::env::temp_dir().join(format!("world-order-{}", crate::oauth::random_b64(9)));
+        std::fs::create_dir_all(&root).unwrap();
+        let seed = Seed { id: "kinpaku".into(), name: "Kinpaku".into(), design_md: "---\nworld: \"kinpaku\"\n---\n# K\n".into(), sidecar: serde_json::Map::new() };
+        assert!(write(&root, &root, &seed).is_ok());
+        let mtime = |p: &str| std::fs::metadata(root.join(p)).unwrap().modified().unwrap();
+        assert!(mtime(".impeccable/design.json") >= mtime("DESIGN.md"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -702,6 +855,21 @@ mod tests {
     }
 
     #[test]
+    fn printed_seeds_name_their_world_like_written_ones() {
+        // Catches: `--print` handing over a DESIGN.md without `world:`, so an
+        // agent that replaces a design system with it gets random worlds rolled.
+        let answer = serde_json::json!({ "id": "kinpaku", "name": "Kinpaku", "design_md": "---\nname: K\n---\n# K\n", "sidecar": { "colors": {} } });
+        let seed = seeded(parse("kinpaku", &answer).unwrap()).unwrap();
+        let out: serde_json::Value = serde_json::from_str(&printed(&seed)).unwrap();
+        let md = out["design_md"].as_str();
+        assert_eq!(impeccable_context::context::seeded_world(md).as_deref(), Some("kinpaku"));
+        assert_eq!(out["sidecar"]["seededFrom"], serde_json::json!({ "world": "kinpaku", "name": "Kinpaku" }));
+        assert_eq!(out["sidecar"]["colors"], serde_json::json!({}));
+        let other = serde_json::json!({ "id": "kinpaku", "name": "K", "design_md": "---\nworld: swiss\n---\n", "sidecar": {} });
+        assert!(seeded(parse("kinpaku", &other).unwrap()).is_none());
+    }
+
+    #[test]
     fn a_design_file_the_context_reader_finds_anywhere_is_refused() {
         // Catches: a design system in docs/ or .agents/context/ (or the folder
         // IMPECCABLE_CONTEXT_DIR names) missed, so a new root DESIGN.md shadows it
@@ -729,7 +897,7 @@ mod tests {
             let out = String::from_utf8(cap.stdout.borrow().clone()).unwrap();
             assert_eq!(
                 out,
-                format!("{rel} already exists, so nothing was written. To merge this world into it, run impeccable world kinpaku --print and fold its DESIGN.md into yours.\n"),
+                format!("{rel} already exists, so nothing was written. To merge this world into it, run npx impeccable world kinpaku --print and fold its DESIGN.md into yours. If running unattended with no question tool to confirm replacing {rel}, copy the previous file to DESIGN.md.before-world first and disclose it in the final report.\n"),
                 "{rel}"
             );
             assert!(root.join("DESIGN.md").symlink_metadata().is_err(), "{rel}");
@@ -795,5 +963,120 @@ mod tests {
         let mut control = good;
         control["name"] = "W\u{1b}[2J".into();
         assert!(parse("w", &control).is_none());
+    }
+
+    #[test]
+    fn world_roll_sends_bearer_only_to_signed_in_issuer_and_refreshes_or_falls_back() {
+        let fake = crate::test_fake::Fake::start();
+        {
+            let mut k = fake.knobs.lock().unwrap();
+            k.entitled = true;
+            k.worlds = true;
+        }
+        let env = fake.env("world-roll");
+        let deadline = || std::time::Instant::now() + std::time::Duration::from_secs(5);
+
+        // 1. Signed out: returns None with 0 hits to the account issuer.
+        assert!(roll(&env, "scope=direction&key=k1&reroll=0", "impeccable/1.0", true, deadline()).is_none());
+        assert_eq!(fake.hits("/v1/worlds/roll"), 0);
+
+        // Sign in as entitled Pro user with worlds:read.
+        crate::login(&env, &mut |url| crate::test_fake::browser(url), std::time::Duration::from_secs(10)).unwrap();
+
+        // 2. Signed-in Pro user hits /v1/worlds/roll with Bearer + client + telemetry-off headers, receives Pro world (-sm.webp).
+        let pro = roll(&env, "scope=direction&key=k1&reroll=0", "impeccable/1.0 test", true, deadline()).unwrap();
+        assert_eq!(pro["approvedCount"].as_u64(), Some(370));
+        assert_eq!(
+            pro["challengers"][0]["cardBoard"].as_str(),
+            Some("https://impeccable.style/worlds/cards/airbrushed-night-garden-stage-poster-sm.webp")
+        );
+        let rolls = fake.record.lock().unwrap().world_rolls.clone();
+        assert_eq!(rolls.len(), 1);
+        assert_eq!(rolls[0].0, "scope=direction&key=k1&reroll=0");
+        assert_eq!(rolls[0].1.as_deref(), Some("impeccable/1.0 test"));
+        assert_eq!(rolls[0].2.as_deref(), Some("off"));
+        assert!(rolls[0].3, "must send Authorization: Bearer");
+
+        // 3. Telemetry on omits X-Impeccable-Telemetry: off.
+        assert!(roll(&env, "scope=direction&key=k2&reroll=0", "impeccable/1.0", false, deadline()).is_some());
+        let last = fake.record.lock().unwrap().world_rolls.last().cloned().unwrap();
+        assert_eq!(last.2, None);
+
+        // 4. IMPECCABLE_API_URL override skips authenticated roll completely (0 hits to issuer).
+        let hits_before = fake.hits("/v1/worlds/roll");
+        let mut custom_env = env.clone();
+        custom_env.insert("IMPECCABLE_API_URL".into(), "http://127.0.0.1:9/api".into());
+        assert!(roll(&custom_env, "scope=direction&key=k3&reroll=0", "impeccable/1.0", false, deadline()).is_none());
+        assert_eq!(fake.hits("/v1/worlds/roll"), hits_before);
+
+        // 5. Public website host impeccable.style is always refused as an account issuer.
+        let mut site_env = env.clone();
+        site_env.insert("IMPECCABLE_ACCOUNT_URL".into(), "https://impeccable.style".into());
+        assert!(roll(&site_env, "scope=direction&key=k4&reroll=0", "impeccable/1.0", false, deadline()).is_none());
+
+        // 6. Malformed query string is refused without hitting the network.
+        assert!(roll(&env, "scope=direction&key=k1#frag", "impeccable/1.0", false, deadline()).is_none());
+        assert!(roll(&env, "scope=direction\r\nX-Inject: 1", "impeccable/1.0", false, deadline()).is_none());
+        assert_eq!(fake.hits("/v1/worlds/roll"), hits_before);
+
+        // 7. Expired access token uses bounded renewal and succeeds once rotated.
+        let account = Account::from_env(&env).unwrap();
+        let store = crate::store::Store::new(&account);
+        {
+            let lock = store.lock().unwrap();
+            let state = store.state().unwrap();
+            let mut secret = store.secret(&state).unwrap();
+            secret.access_expires_at = 0;
+            store.save(&lock, &state, &secret).unwrap();
+        }
+        // Slow/timed-out renewal returns None immediately without hitting /v1/worlds/roll.
+        let roll_hits_before = fake.hits("/v1/worlds/roll");
+        assert!(
+            roll_with_renew(
+                &env,
+                "scope=direction&key=k5slow&reroll=0",
+                "impeccable/1.0",
+                false,
+                deadline(),
+                |_, _, _, _| None,
+            )
+            .is_none()
+        );
+        assert_eq!(fake.hits("/v1/worlds/roll"), roll_hits_before);
+
+        // Completed renewal persists the rotated token and serves Pro worlds.
+        let token_hits = fake.hits("/oauth/token");
+        assert!(
+            roll_with_renew(
+                &env,
+                "scope=direction&key=k5&reroll=0",
+                "impeccable/1.0",
+                false,
+                deadline(),
+                |_, acc, _, _| {
+                    let mut s = Session::load_quietly(acc).ok()?;
+                    s.refresh().ok()?;
+                    Some(s)
+                },
+            )
+            .is_some()
+        );
+        assert_eq!(fake.hits("/oauth/token"), token_hits + 1);
+
+        // 8. Redirect off-origin is never followed (redirects(0)) and returns None.
+        fake.route(
+            "GET",
+            "/v1/worlds/roll",
+            302,
+            vec![("location".into(), "https://attacker.example/steal".into())],
+            "",
+        );
+        assert!(roll(&env, "scope=direction&key=k6&reroll=0", "impeccable/1.0", false, deadline()).is_none());
+
+        // 9. Auth refusal (401/403) returns None so concept-seed falls back to anonymous roll.
+        fake.route("GET", "/v1/worlds/roll", 403, vec![], r#"{"error":"forbidden"}"#);
+        assert!(roll(&env, "scope=direction&key=k7&reroll=0", "impeccable/1.0", false, deadline()).is_none());
+
+        let _ = std::fs::remove_dir_all(account.home);
     }
 }

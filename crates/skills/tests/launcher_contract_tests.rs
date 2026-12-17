@@ -25,6 +25,7 @@ fn read(path: &str) -> String {
 }
 
 #[test]
+<<<<<<< HEAD
 fn shipped_launchers_match_the_source() {
     let [src, plugin] = launcher_dirs();
     for name in ["impeccable", "impeccable.cmd", "engine-checksums.txt"] {
@@ -32,6 +33,87 @@ fn shipped_launchers_match_the_source() {
             read(&format!("{src}/{name}")).replace("\r\n", "\n"),
             read(&format!("{plugin}/{name}")).replace("\r\n", "\n"),
             "plugin/skills/impeccable/scripts/{name} differs from skill/scripts/{name}"
+=======
+fn sh_launcher_asset_naming_matches_engine() {
+    let sh = launcher_file("impeccable");
+    // The composed URL is <base>/engine-v<version>/impeccable-<os>-<arch>[.exe].
+    assert!(sh.contains(&format!("IMPECCABLE_DOWNLOAD_BASE:-{DEFAULT_DOWNLOAD_BASE}")));
+    assert!(sh.contains(r#"asset="impeccable-$os-$arch""#));
+    assert!(sh.contains(r#"url="$base/engine-v$version/$asset""#));
+    // Windows-on-ARM fallback, same naming the engine computes.
+    let win_x64 = asset_url(DEFAULT_DOWNLOAD_BASE, "V", "windows", "x64");
+    assert!(win_x64.ends_with("/engine-vV/impeccable-windows-x64.exe"));
+    assert!(sh.contains(r#"url="$base/engine-v$version/impeccable-windows-x64.exe""#));
+    // The PATH and unversioned home candidates are probed.
+    assert!(sh.contains("engine-probe"));
+    assert!(sh.contains(r#"probe_ok "$home_bin""#));
+    assert!(sh.contains("probe_ok impeccable"));
+    // The final error must not recommend the npm package (it still serves 3.x).
+    assert!(!sh.contains("npm i -g"));
+    assert!(!sh.contains("npm install"));
+}
+
+#[test]
+fn cmd_launcher_asset_naming_matches_engine() {
+    let cmd = launcher_file("impeccable.cmd");
+    assert!(cmd.contains(DEFAULT_DOWNLOAD_BASE));
+    // URL construction: expanded on straight-line statements, no blocks.
+    assert!(cmd.contains(r#"set "asset=impeccable-windows-%arch%.exe""#));
+    assert!(cmd.contains(r#"set "url=%IMPECCABLE_DOWNLOAD_BASE%/engine-v%version%/%asset%""#));
+    // arm64 falls back to the x64 asset (Windows on ARM runs x64 binaries).
+    assert!(cmd.contains(r#"set "asset=impeccable-windows-x64.exe""#));
+    assert!(cmd.contains(r#"if /I "%PROCESSOR_ARCHITECTURE%"=="ARM64" set "arch=arm64""#));
+    // sha256 verification via Windows' certutil, by full path because MSYS2
+    // puts NSS's certutil first on PATH (#2236), against the committed manifest.
+    assert!(cmd.contains(r#""%SystemRoot%\System32\certutil.exe" -hashfile"#));
+    assert!(
+        !cmd.lines().any(|line| line.trim_start().starts_with("certutil ")),
+        "certutil must not be resolved from PATH"
+    );
+    assert!(cmd.contains("engine-checksums.txt"));
+    // engine-probe handshake for PATH / unversioned home candidates.
+    assert!(cmd.contains("engine-probe"));
+    assert!(cmd.contains(r#"findstr /b /c:"impeccable-engine""#));
+    assert!(!cmd.contains("npm i -g"));
+}
+
+#[test]
+fn cmd_launcher_forwards_engine_exit_code() {
+    // Bare `exit /b` drops the process exit code when this file is cmd.exe's
+    // entry point (cmd /c, PowerShell, Node spawn). Forward %errorlevel%
+    // after each engine invocation instead.
+    let cmd = launcher_file("impeccable.cmd");
+    for (i, line) in cmd.lines().enumerate() {
+        assert_ne!(
+            line.trim(),
+            "exit /b",
+            "impeccable.cmd line {}: bare exit /b drops the process code: {line}",
+            i + 1
+        );
+    }
+    // Three engine invocations: the PATH candidate run directly (an .exe or
+    // .com) or through `call` (a .cmd or .bat shim, #1240), and :run.
+    let forward = "exit /b %errorlevel%";
+    assert_eq!(
+        cmd.matches(forward).count(),
+        3,
+        "both PATH candidate forms and :run must forward the engine exit code"
+    );
+}
+
+#[test]
+fn cmd_launcher_has_no_multiline_parenthesized_blocks() {
+    // cmd.exe expands %var% inside a parenthesized block at parse time, so a
+    // `set` + read-back inside one block silently reads the pre-block value
+    // (rollout review S3: the download path could never fire). The launcher
+    // is written as straight-line goto flow; keep it that way.
+    let cmd = launcher_file("impeccable.cmd");
+    for (i, line) in cmd.lines().enumerate() {
+        assert!(
+            !line.trim_end().ends_with('('),
+            "impeccable.cmd line {}: opens a multi-line parenthesized block: {line}",
+            i + 1
+>>>>>>> 476a2f7f355f3787f9239d553344305d546c070d
         );
     }
 }

@@ -41,6 +41,47 @@ pub(super) fn apply(
             ));
         }
     }
+    if let Some(old) = old.filter(|o| ["cursor", "copilot", "opencode", "antigravity"].contains(&o.spec.harness.as_str())) {
+        for path in targets(&old.spec)
+            .into_iter()
+            .filter(|p| render::json_entries_file(&old.spec, p))
+        {
+            // A missing file holds nothing of ours to protect: the apply writes it afresh.
+            let Ok(current) = fs::read(&path) else { continue };
+            // Drift is a change to what we wrote, judged by value: the agent rewriting the file in its own
+            // layout, or adding servers of its own, is no edit of ours (REN-3139: Antigravity, Cursor and
+            // Copilot reformat their MCP files).
+            let rendered = render(&old.spec, &path, Some(&current))?;
+            let allow_jsonc = render::jsonc_allowed(&old.spec.harness);
+            let same = rendered == current
+                || matches!(
+                    (
+                        render::parse_unique_json_for(&rendered, allow_jsonc),
+                        render::parse_unique_json_for(&current, allow_jsonc)
+                    ),
+                    (Ok(a), Ok(b)) if a == b || adopted(&old.spec, &a, b.clone())
+                );
+            if !same {
+                return Err((
+                    "mcp_file_drift",
+                    "MCP configuration changed outside the engine".into(),
+                    4,
+                ));
+            }
+        }
+    }
+    if s.harness == "opencode" && (s.wake_plugin.is_some() || old.is_some_and(|j| j.spec.wake_plugin.is_some())) {
+        let path = render::hooks_file(s);
+        if let Ok(current) = fs::read(&path) {
+            let physical = canonical_target(&path)?;
+            let expected = old.and_then(|j| j.snapshots.iter().find(|x| x.path == physical))
+                .map(|x| x.last_written_value.as_slice())
+                .or_else(|| s.wake_plugin.as_deref().map(str::as_bytes));
+            if expected != Some(current.as_slice()) {
+                return Err(("plugin_drift", "The opencode Loop plugin was changed; it was left alone".into(), 4));
+            }
+        }
+    }
     // A managed block the person edited is theirs: a reapply that would
     // replace it is refused before anything is written (pristine#4333).
     if s.instruction.is_some() {
@@ -69,7 +110,7 @@ pub(super) fn apply(
     let mut touched_physical = Vec::new();
     for path in touched {
         let before = fs::read(&path).ok();
-        let physical = canonical_target(&path)?;
+        let physical = targets::physical_target(s, &path)?;
         touched_physical.push(physical.clone());
         let mut base = before.clone();
         if let Some(old) = old {
@@ -94,13 +135,11 @@ pub(super) fn apply(
                 } else {
                     old.spec.clone()
                 };
-                if let Some(updated) = render::remove_owned(
-                    &old_spec,
-                    &physical,
-                    base.as_deref().unwrap_or_default(),
-                    original,
-                )? {
-                    base = Some(updated);
+                // A file that's gone holds nothing of ours to take out.
+                if let Some(current) = base.as_deref() {
+                    if let Some(updated) = render::remove_owned(&old_spec, &path, current, original)? {
+                        base = Some(updated);
+                    }
                 }
             }
         }
@@ -133,7 +172,9 @@ pub(super) fn apply(
         if before != next {
             writes.push((path.clone(), next, managed));
         } else if managed {
-            if let Some(mut claim) = find_resource_claim(home, &physical) {
+            if let Some(mut claim) = old.and_then(|j| j.snapshots.iter().find(|x| x.path == physical)).cloned()
+                .or_else(|| find_resource_claim(home, &physical))
+            {
                 let id = installation_claim(s);
                 if !claim.claims.contains(&id) {
                     claim.claims.push(id)
@@ -156,12 +197,20 @@ pub(super) fn apply(
             }
         }
     }
+    let mut new_dirs = Vec::new();
+    for dir in render::own_dirs(s) {
+        if matches!(fs::symlink_metadata(&dir), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+            new_dirs.push(canonical_target(&dir)?);
+        }
+    }
+    let mut created_dirs = old.map(|j| j.created_dirs.clone()).unwrap_or_default();
+    for dir in &new_dirs { if !created_dirs.contains(dir) { created_dirs.push(dir.clone()); } }
     let pending_path = home.join(format!("{}.pending.json", installation_id(s)));
     let pending_targets = writes
         .iter()
         .map(|(p, after, _)| {
             Ok(PendingTarget {
-                path: canonical_target(p)?,
+                path: targets::physical_target(s, p)?,
                 before: fs::read(p).ok(),
                 after: after.clone(),
             })
@@ -180,10 +229,12 @@ pub(super) fn apply(
                 desired_spec: s.clone(),
                 prior_spec: old.map(|j| j.spec.clone()),
                 targets: pending_targets,
+                created_dirs: new_dirs.clone(),
             },
         )?;
         failpoint("journal_intent")?;
     }
+    for dir in &new_dirs { fs::create_dir(dir).map_err(ioerr)?; }
     for (logical, next, managed) in writes {
         let before = fs::read(&logical).ok();
         let path = if let Some(next) = &next {
@@ -247,6 +298,7 @@ pub(super) fn apply(
         spec: s.clone(),
         snapshots: all,
         resources,
+        created_dirs,
     })
 }
 pub(super) fn build_resource_records(
@@ -321,15 +373,30 @@ pub(super) fn build_resource_records(
             };
             let before = snap.before.as_deref().unwrap_or_default();
             let after = snap.last_written_value.as_slice();
-            if (path.ends_with("settings.json") || path.ends_with("hooks.json"))
-                && !s.hooks.is_empty()
+            if s.wake_plugin.is_some() && path == render::hooks_file(s) {
+                add("plugin", "wake", &physical.display().to_string(),
+                    snap.before.as_ref().map(|b| Value::String(String::from_utf8_lossy(b).into_owned())),
+                    Value::String(s.wake_plugin.clone().unwrap()));
+            }
+            if render::json_entries_file(s, &path)
             {
-                let pre = render::parse_unique_json(before).ok();
+                let allow_jsonc = render::jsonc_allowed(&s.harness);
+                add(
+                    "json-entries",
+                    "entries",
+                    &physical.display().to_string(),
+                    render::parse_unique_json_for(before, allow_jsonc).ok(),
+                    render::parse_unique_json_for(after, allow_jsonc).unwrap_or(Value::Null),
+                );
+            }
+            if path == render::hooks_file(s) && !s.hooks.is_empty()
+            {
+                let pre = render::parse_unique_json_for(before, render::jsonc_allowed(&s.harness)).ok();
                 for h in &s.hooks {
-                    let entry = h.entry();
+                    let entry = h.entry(&s.harness);
                     let present = pre
                         .as_ref()
-                        .and_then(|v| v.get("hooks"))
+                        .and_then(|v| v.get(s.hooks_key()))
                         .and_then(|v| v.get(&h.event))
                         .and_then(Value::as_array)
                         .is_some_and(|a| a.contains(&entry));
@@ -375,7 +442,7 @@ pub(super) fn build_resource_records(
                     );
                 }
             }
-            if path.ends_with("CLAUDE.md") || path.ends_with("AGENTS.md") {
+            if render::is_rule_file(&path) {
                 let marker = format!("impeccable:{}", s.owner);
                 let start = format!("<!-- {marker} start -->");
                 let end = format!("<!-- {marker} end -->");
@@ -645,16 +712,23 @@ pub(super) fn undo(
             }
             removed.push(snap.path.clone())
         } else {
+            // Select the format from the logical target, even when a parent is linked.
+            let logical = targets(&j.spec).into_iter()
+                .find(|p| canonical_target(p).is_ok_and(|physical| physical == snap.path))
+                .unwrap_or_else(|| snap.path.clone());
             // What was written, not what the caller asks about now.
             match render::remove_owned(
                 &j.spec,
-                &snap.path,
+                &logical,
                 current.as_deref().unwrap_or_default(),
                 snap.before.as_deref(),
             )? {
                 Some(updated) if current.as_deref() != Some(updated.as_slice()) => {
                     safe_write(&snap.path, current.as_deref(), &updated)?;
                     removed.push(snap.path.clone());
+                    for server in render::drifted_http_servers(&j.spec, &logical, &updated, snap.before.as_deref()) {
+                        conflicts.push(json!(format!("{}#mcp:{server}", snap.path.display())));
+                    }
                     // A hook the person edited stays; report it, not just the file.
                     for hook in render::drifted_hooks(&j.spec, &updated, snap.before.as_deref()) {
                         conflicts.push(json!(format!("{}#{hook}", snap.path.display())));
@@ -683,9 +757,36 @@ pub(super) fn undo(
             .into_iter()
             .map(|name| json!(format!("mcp:{name}"))),
     );
+    for dir in j.created_dirs.iter().rev() { let _ = fs::remove_dir(dir); }
     let _ = s;
     Ok(json!({"removed":true,"resourcesRemoved":removed,"conflicts":conflicts}))
 }
 pub(super) fn hex(b: &[u8]) -> String {
     b.iter().map(|v| format!("{v:02x}")).collect()
+}
+
+/// Whether `current` differs from what the journal last wrote only in what another Impeccable install
+/// sets in a managed entry: which `mcp` binary runs (still run as `mcp`) and the values of the same env
+/// keys, as an earlier `--mcp-only` connect or another Impeccable home writes (REN-3139, Paul's walk).
+/// Anything else a person changed (`disabled`, an env key of their own, other fields) is still drift.
+fn adopted(spec: &Spec, rendered: &Value, mut current: Value) -> bool {
+    let section = if spec.harness == "opencode" { "mcp" } else { "mcpServers" };
+    let mcp_binary = |v: &Value| v["command"].as_str().and_then(|c| Path::new(c).file_name()).is_some_and(|n| n == "mcp");
+    let keys = |v: &Value| v.as_object().map(|o| o.keys().cloned().collect::<std::collections::BTreeSet<_>>());
+    let ours = |found: &Value, wanted: &Value| {
+        let (Some(f), Some(w)) = (found.as_object(), wanted.as_object()) else { return false };
+        let rest_same = f.keys().chain(w.keys()).filter(|k| *k != "command" && *k != "env").all(|k| f.get(k) == w.get(k));
+        mcp_binary(found) && mcp_binary(wanted) && found["args"] == json!(["mcp"]) && rest_same
+            && keys(&found["env"]).unwrap_or_default() == keys(&wanted["env"]).unwrap_or_default()
+    };
+    for name in spec.mcp_entries.keys() {
+        let Some(servers) = current.get_mut(section).and_then(Value::as_object_mut) else { return false };
+        match (servers.get(name), rendered.get(section).and_then(|r| r.get(name))) {
+            (Some(found), Some(wanted)) if ours(found, wanted) => {
+                servers.insert(name.clone(), wanted.clone());
+            }
+            _ => {}
+        }
+    }
+    &current == rendered
 }

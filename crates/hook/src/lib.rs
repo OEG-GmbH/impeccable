@@ -12,6 +12,7 @@
 
 pub mod admin;
 pub mod before_edit;
+mod edit_scope;
 pub mod hook;
 pub mod hook_claim;
 pub mod hook_lib;
@@ -19,7 +20,6 @@ pub mod hook_sessions;
 mod oeg_fs;
 mod build_completion;
 mod stop_baseline;
-mod stop_discovery;
 pub mod util;
 
 use impeccable_common::Io;
@@ -51,10 +51,20 @@ pub fn run_hook_with_pack(
     html: &dyn HtmlEngine,
     rule_pack: Option<&'static dyn impeccable_core::rule_pack::RulePack>,
 ) -> i32 {
+    run_hook_with_session_lines(io, html, rule_pack, &mut |_, _| {})
+}
+
+/// Session-start extension, called only after the design hook's existing consent gate.
+pub fn run_hook_with_session_lines(
+    io: &mut Io,
+    html: &dyn HtmlEngine,
+    rule_pack: Option<&'static dyn impeccable_core::rule_pack::RulePack>,
+    lines: &mut dyn FnMut(&mut Io, &str),
+) -> i32 {
     let stdin = io.stdin().to_string();
     let mut rt = runtime(io, html);
     rt.rule_pack = rule_pack;
-    hook::run(&rt, &stdin, io)
+    hook::run_with_session_lines(&rt, &stdin, io, lines)
 }
 
 /// `impeccable hook-before-edit` (the retired Cursor preToolUse gate, kept

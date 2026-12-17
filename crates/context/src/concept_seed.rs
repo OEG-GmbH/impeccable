@@ -70,7 +70,8 @@ pub fn mode_rules_block(env: &Env, cwd: &str, mode: &str) -> String {
 /// The PRESENTATION block printed after every roll: new-work.md's decision
 /// round, condensed. `build_path` is the recorded default and its file.
 pub fn presentation_block(env: &Env, cwd: &str, scope: &str, reroll: usize, degraded: bool, register: Option<&str>, mode: Option<&str>, build_path: Option<&(String, String)>) -> String {
-    let sq = crate::provider::detect(env, cwd).verb_cmd("serve-question");
+    let provider = crate::provider::detect(env, cwd);
+    let sq = provider.verb_cmd("serve-question");
     let present = fill(if reroll > 0 { t::PRESENT_REROLL } else { t::PRESENT_FIRST }, &[("SQ", &sq)]);
     // Operate and Read surfaces build in code whatever the project records;
     // the recorded default governs Persuade and Experience.
@@ -79,13 +80,16 @@ pub fn presentation_block(env: &Env, cwd: &str, scope: &str, reroll: usize, degr
     // A degraded roll is one text-only card, except the safer register,
     // whose lineup of grounded candidates plus canon is a full hand.
     let single_card = degraded && register != Some("safer");
-    let comps = match (scope, single_card, code_led) {
-        ("direction", true, _) => t::COMPS_DIRECTION_DEGRADED,
-        ("direction", false, true) => t::COMPS_DIRECTION_CODE,
-        ("direction", false, false) => t::COMPS_DIRECTION,
-        (_, _, true) => t::COMPS_SURFACE_CODE,
-        _ => t::COMPS_SURFACE,
-    };
+    let comps = fill(
+        match (scope, single_card, code_led) {
+            ("direction", true, _) => t::COMPS_DIRECTION_DEGRADED,
+            ("direction", false, true) => t::COMPS_DIRECTION_CODE,
+            ("direction", false, false) => t::COMPS_DIRECTION,
+            (_, _, true) => t::COMPS_SURFACE_CODE,
+            _ => t::COMPS_SURFACE,
+        },
+        &[("SKETCH", t::HTML_SKETCH)],
+    );
     let build = match (mode_code, build_path) {
         (Some(m), recorded) => {
             let recorded = match recorded {
@@ -102,7 +106,15 @@ pub fn presentation_block(env: &Env, cwd: &str, scope: &str, reroll: usize, degr
     // after serving, before the wait; a single text card has neither.
     let when = if scope == "direction" && single_card { t::WAIT_NOW } else if code_led { t::WAIT_AFTER_SKETCHES } else { t::WAIT_AFTER_COMPS };
     let wait = fill(t::PRESENT_WAIT, &[("SQ", &sq), ("WHEN", when)]);
-    [t::PRESENTATION_HEADER, &present, comps, &wait, &build, t::PRESENT_FALLBACK].join("\n") + "\n"
+    // The ask step leads a first roll only: a re-roll follows answers already given.
+    let ask = if reroll == 0 { vec![t::PRESENT_ASK_FIRST] } else { vec![] };
+    let mut out = [&[t::PRESENTATION_HEADER][..], &ask, &[present.as_str(), &comps, &wait, &build, t::PRESENT_FALLBACK]].concat().join("\n") + "\n";
+    if !(scope == "direction" && single_card) && env.get("OPENAI_API_KEY").is_some_and(|v| !v.is_empty()) {
+        let gen = provider.verb_cmd("generate-image");
+        out.push_str(&fill(t::PRESENT_IMAGE_GEN, &[("GEN", &gen), ("MODEL", crate::generate_image::DEFAULT_MODEL)]));
+        out.push('\n');
+    }
+    out
 }
 
 struct ApiBudget {
@@ -143,6 +155,7 @@ fn form_encode(s: &str) -> String {
     out
 }
 
+<<<<<<< HEAD
 /// Fork: the roll service is never asked. A roll deals from a local
 /// catalog (`IMPECCABLE_CATALOG_DIR`) when one exists, else it runs degraded.
 pub(crate) const OEG_ROLL_SERVICE_DISABLED: bool = true;
@@ -151,6 +164,54 @@ fn fetch_roll(env: &Env, cwd: &str, budget: &mut ApiBudget, scope: &str, key: &s
     if OEG_ROLL_SERVICE_DISABLED {
         return None;
     }
+=======
+/// Optional authenticated roll fetcher injected by the CLI router so signed-in
+/// Pro users hit `<account-issuer>/v1/worlds/roll` with their OAuth Bearer token
+/// without coupling `impeccable-context` to `impeccable-account`.
+/// Arguments: `(query_string, client_header, telemetry_off, timeout)`.
+pub type AuthRoll<'a> = &'a mut dyn FnMut(&str, &str, bool, Duration) -> Option<Value>;
+
+fn valid_challenger(v: &Value) -> bool {
+    let non_empty = |k: &str| v.get(k).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty());
+    v.is_object()
+        && non_empty("id")
+        && non_empty("form")
+        && non_empty("spark")
+        && non_empty("webLeverage")
+        && v.get("system")
+            .and_then(Value::as_array)
+            .is_some_and(|rules| rules.iter().all(|r| r.as_str().is_some()))
+}
+
+fn valid_roll_payload(roll: &Value, settled: bool) -> bool {
+    if !roll.is_object() {
+        return false;
+    }
+    if settled {
+        return roll
+            .get("challengers")
+            .and_then(Value::as_array)
+            .map_or(true, |a| a.iter().all(valid_challenger));
+    }
+    roll.get("challengers")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty() && a.iter().all(valid_challenger))
+}
+
+fn fetch_roll(
+    env: &Env,
+    cwd: &str,
+    budget: &mut ApiBudget,
+    auth_roll: Option<AuthRoll<'_>>,
+    scope: &str,
+    key: &str,
+    mode: Option<&str>,
+    grain: Option<&str>,
+    platform: Option<&str>,
+    reroll: usize,
+    settled: bool,
+) -> Option<Value> {
+>>>>>>> 476a2f7f355f3787f9239d553344305d546c070d
     let mut params = vec![("scope", scope.to_string()), ("key", key.to_string()), ("reroll", reroll.to_string())];
     if let Some(m) = mode {
         params.push(("mode", m.to_string()));
@@ -162,24 +223,40 @@ fn fetch_roll(env: &Env, cwd: &str, budget: &mut ApiBudget, scope: &str, key: &s
         params.push(("platform", p.to_string()));
     }
     let qs: Vec<String> = params.iter().map(|(k, v)| format!("{}={}", form_encode(k), form_encode(v))).collect();
-    let url = format!("{}/roll?{}", api_base(env), qs.join("&"));
+    let qs_str = qs.join("&");
+    let remaining = budget.remaining();
+    // An opt-out still rolls (it costs nothing); only IMPECCABLE_OFFLINE skips the request.
+    if remaining.is_zero() || telemetry::offline(env) {
+        return None;
+    }
+    let client_hdr = telemetry::client_header(env, cwd);
+    if let Some(try_auth) = auth_roll {
+        let telemetry_off = !telemetry::may_send(env, cwd, Some(key));
+        // Reserve a fallback window when the total budget allows it so an unreachable
+        // or slow account host still degrades cleanly to the anonymous roll endpoint.
+        let auth_timeout = if remaining >= Duration::from_millis(400) {
+            remaining.saturating_mul(3) / 4
+        } else {
+            remaining
+        };
+        if let Some(roll) = try_auth(&qs_str, &client_hdr, telemetry_off, auth_timeout) {
+            if valid_roll_payload(&roll, settled) {
+                return Some(roll);
+            }
+        }
+    }
     let remaining = budget.remaining();
     if remaining.is_zero() {
         return None;
     }
-    let mut req = telemetry::agent(&url, remaining).get(&url).set(telemetry::CLIENT_HEADER, &telemetry::client_header(env, cwd));
-    // Opted out: the roll is still the feature, so it is requested, and the
-    // server is told to record nothing for it.
-    if telemetry::telemetry_disabled(env, cwd) {
-        req = req.set(telemetry::TELEMETRY_HEADER, "off");
-    }
-    let res = req.call().ok()?;
+    let url = format!("{}/roll?{}", api_base(env), qs_str);
+    let res = telemetry::agent(&url, remaining).get(&url).set(telemetry::CLIENT_HEADER, &client_hdr).call().ok()?;
     if res.status() < 200 || res.status() >= 300 {
         return None;
     }
     let text = res.into_string().ok()?;
     let roll: Value = serde_json::from_str(&text).ok()?;
-    if !settled && roll.get("challengers")?.as_array()?.is_empty() {
+    if !valid_roll_payload(&roll, settled) {
         return None;
     }
     Some(roll)
@@ -213,7 +290,8 @@ enum PingOutcome {
 /// (by the decision page or an earlier ping) sends nothing. With no record
 /// the arguments go as given.
 fn ping_chosen(env: &Env, cwd: &str, budget: &mut ApiBudget, a: &PingArgs) -> PingOutcome {
-    if telemetry::telemetry_disabled(env, cwd) {
+    // Opted out, or nobody has answered the usage question: nothing is sent.
+    if !telemetry::may_send(env, cwd, a.key) {
         return PingOutcome::Skipped;
     }
     let mut chosen_id = a.chosen_id.filter(|s| !s.is_empty());
@@ -429,10 +507,31 @@ pub(crate) struct RollMeta {
     pub hand_id: Option<String>,
 }
 
+/// Why a roll printed nothing.
+enum RollStop {
+    /// An argument the roll refuses: the message for stderr, exit 1.
+    Invalid(String),
+    /// The roll needs the roll API and nobody has answered the usage question
+    /// (`telemetry::must_ask`): the agent asks the person, then reruns it.
+    AskPerson,
+}
+
+impl From<String> for RollStop {
+    fn from(msg: String) -> RollStop {
+        RollStop::Invalid(msg)
+    }
+}
+
+impl From<&str> for RollStop {
+    fn from(msg: &str) -> RollStop {
+        RollStop::Invalid(msg.to_string())
+    }
+}
+
 /// JS: renderConceptSeed
 /// Returns the text plus the roll's `RollMeta`, for the roll record.
-fn render_concept_seed(env: &Env, cwd: &str, budget: &mut ApiBudget, a: &SeedArgs) -> Result<(String, RollMeta), String> {
-    let (scope, reroll, roll, degraded, meta) = render_roll(env, cwd, budget, a)?;
+fn render_concept_seed(env: &Env, cwd: &str, budget: &mut ApiBudget, auth_roll: Option<AuthRoll<'_>>, a: &SeedArgs) -> Result<(String, RollMeta), RollStop> {
+    let (scope, reroll, roll, degraded, meta) = render_roll(env, cwd, budget, auth_roll, a)?;
     // PRESENTATION closes every roll, where a middle-truncated read still
     // reaches it, like the restated lines above it.
     let register = a.register.clone().flatten();
@@ -445,7 +544,7 @@ fn render_concept_seed(env: &Env, cwd: &str, budget: &mut ApiBudget, a: &SeedArg
 
 /// The roll itself: (scope, re-roll round, text, degraded, records).
 #[allow(clippy::type_complexity)]
-fn render_roll(env: &Env, cwd: &str, budget: &mut ApiBudget, a: &SeedArgs) -> Result<(&'static str, usize, String, bool, RollMeta), String> {
+fn render_roll(env: &Env, cwd: &str, budget: &mut ApiBudget, auth_roll: Option<AuthRoll<'_>>, a: &SeedArgs) -> Result<(&'static str, usize, String, bool, RollMeta), RollStop> {
     let scope = match a.scope.as_deref() {
         Some("surface") => "surface",
         Some("direction") => "direction",
@@ -477,12 +576,12 @@ fn render_roll(env: &Env, cwd: &str, budget: &mut ApiBudget, a: &SeedArgs) -> Re
     let grain: Option<&str> = match &a.grain {
         None => None,
         Some(Some(g)) if COMPOSITION_GRAINS.contains(&g.as_str()) => Some(g.as_str()),
-        Some(_) => return Err(format!("concept-seed: --grain must be one of {}", COMPOSITION_GRAINS.join(", "))),
+        Some(_) => return Err(format!("concept-seed: --grain must be one of {}", COMPOSITION_GRAINS.join(", ")).into()),
     };
     let platform: Option<&str> = match &a.platform {
         None => None,
         Some(Some(p)) if COMPOSITION_PLATFORMS.contains(&p.as_str()) => Some(p.as_str()),
-        Some(_) => return Err(format!("concept-seed: --platform must be one of {}", COMPOSITION_PLATFORMS.join(", "))),
+        Some(_) => return Err(format!("concept-seed: --platform must be one of {}", COMPOSITION_PLATFORMS.join(", ")).into()),
     };
     if !(a.candidate_count.is_finite() && a.candidate_count.fract() == 0.0) || a.candidate_count < 5.0 || a.candidate_count > 7.0 {
         return Err("concept-seed: --candidate-count must be an integer from 5 to 7".into());
@@ -555,7 +654,15 @@ fn render_roll(env: &Env, cwd: &str, budget: &mut ApiBudget, a: &SeedArgs) -> Re
         // the API. The grounded structural deal needs no network request.
         None
     } else {
-        fetch_roll(env, cwd, budget, scope, key, mode, grain, platform, reroll, settled_world.is_some()).map(|roll| RollData {
+        // This roll is where a person nobody has asked yet is asked once: before any
+        // request, and never as a degraded roll. On a read-only home we cannot save
+        // an answer, so `must_ask` is false and telemetry stays off silently while
+        // catalog worlds still roll (opting out costs nothing).
+        let off = telemetry::telemetry_disabled(env, cwd);
+        if telemetry::must_ask(env, off) {
+            return Err(RollStop::AskPerson);
+        }
+        fetch_roll(env, cwd, budget, auth_roll, scope, key, mode, grain, platform, reroll, settled_world.is_some()).map(|roll| RollData {
             source: "api".into(),
             pool_revision: vs(&roll, "poolRevision"),
             hand_id: roll.get("handId").and_then(Value::as_str).map(str::to_string),
@@ -630,7 +737,9 @@ fn render_roll(env: &Env, cwd: &str, budget: &mut ApiBudget, a: &SeedArgs) -> Re
             return Ok((scope, reroll, fill(t::DEGRADED_SAFER, &pairs), true, RollMeta { worlds: vec![], api: false, pool_revision: None, hand_id: None }));
         }
         let degraded_register = if register == Some("bolder") { t::DEGRADED_BOLDER.to_string() } else { String::new() };
+        let no_challengers = if telemetry::offline(env) { t::DEGRADED_OFFLINE } else { t::DEGRADED_UNREACHABLE };
         let mut pairs = common.clone();
+        pairs.push(("NOCHALLENGERS", no_challengers));
         pairs.push(("DEGRADEDHEADER", &degraded_header));
         pairs.push(("DEGRADEDREGISTER", &degraded_register));
         pairs.push(("ASSIGNED_OR_DEALT", &assigned_or_dealt));
@@ -676,7 +785,9 @@ fn render_roll(env: &Env, cwd: &str, budget: &mut ApiBudget, a: &SeedArgs) -> Re
     } else {
         String::new()
     };
-    let telemetry_block = if data.source == "api" {
+    // The choice ping is skipped unless telemetry is explicitly consented for this run.
+    let send_telemetry = telemetry::may_send(env, cwd, Some(key));
+    let telemetry_block = if data.source == "api" && send_telemetry {
         let mut pairs = common.clone();
         pairs.push(("TELEMETRY_CHOICE", if scope == "direction" { t::TELEMETRY_CHOICE_DIRECTION } else { t::TELEMETRY_CHOICE_SURFACE }));
         fill(t::TELEMETRY_BLOCK, &pairs)
@@ -734,7 +845,31 @@ fn render_roll(env: &Env, cwd: &str, budget: &mut ApiBudget, a: &SeedArgs) -> Re
 }
 
 
+fn usage() -> &'static str {
+    concat!(
+        "Usage: impeccable concept-seed [--scope surface|direction] [--mode persuade|operate|read|experience]\n",
+        "           [--grain product|flow|view|region] [--platform web|ios|android] [--candidate-count 5..7]\n",
+        "           [--from <key|seed reference>] [--reroll <n> [--register safer|bolder]] [--replace-world]\n",
+        "       impeccable concept-seed --chosen <id> --kind <kind> --from <key> --scope <scope>\n",
+        "       impeccable concept-seed --check-seed <seed reference|none>\n",
+        "\n",
+        "Roll the concept seed for a new-work round: the dealt indices and challengers the\n",
+        "round builds on. Without --from each roll draws a new key; pass --from with the key\n",
+        "or seed reference a roll printed to repeat it. --chosen and --kind record the card\n",
+        "the user picked; --check-seed says whether this machine rolled a seed reference.",
+    )
+}
+
 pub fn run(args: &[String], io: &mut Io) -> i32 {
+    run_with_roll(args, io, None)
+}
+
+pub fn run_with_roll(args: &[String], io: &mut Io, auth_roll: Option<AuthRoll<'_>>) -> i32 {
+    // Help rolls nothing: no key drawn, no record or ledger written, no request (#1887).
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        io.out(&format!("{}\n", usage()));
+        return 0;
+    }
     let cwd = io.cwd.to_string_lossy().into_owned();
     let env = io.env.clone();
     let idx = |name: &str| args.iter().position(|a| a == name);
@@ -746,7 +881,7 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
     if let Some(v) = val("--check-seed") {
         let v = v.unwrap_or_default();
         if v == "none" {
-            let available = telemetry::seed_salt(&env, &cwd).is_some();
+            let available = telemetry::can_make_seed_salt(&env, &cwd);
             io.out(if available { "SEED NONE: this machine can make seed references, so a brief written here records one; `none` means the roll was skipped.\n" } else { "SEED NONE ACCEPTED: this machine has no seed salt, so no reference can exist and the brief rightly records none.\n" });
             return if available { 1 } else { 0 };
         }
@@ -754,7 +889,7 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
             io.out("SEED UNKNOWN: not a seed reference (`seed:` and 16 hex). A raw key never belongs in a brief.\n");
             return 1;
         }
-        return match telemetry::Ledger::new(&env, &cwd).resolve(&v) {
+        return match telemetry::Ledger::resolve_key(&cwd, &v) {
             Ok(_) => {
                 io.out(&format!("SEED KNOWN: {} was rolled on this machine.\n", v));
                 0
@@ -774,9 +909,9 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         // else is ignored rather than sent.
         let reroll = flat(val("--reroll")).map(|s| crate::critique_storage::js_number(&s)).filter(|n| n.is_finite() && n.fract() == 0.0 && *n >= 0.0 && *n <= telemetry::MAX_REROLL as f64).map(|n| n as usize);
         let option = flat(val("--option")).map(|s| crate::critique_storage::js_number(&s)).filter(|n| n.is_finite() && n.fract() == 0.0 && *n >= 0.0 && *n <= telemetry::MAX_OPTION as f64).map(|n| n as usize);
-        // A seed reference resolves to its key; one this machine never
-        // recorded sends nothing, since the ping needs the key the roll used.
-        let from = match from.as_deref().map(|f| telemetry::Ledger::new(&env, &cwd).resolve(f)) {
+        // A seed reference resolves to its key without touching seed-salt; one this
+        // machine never recorded sends nothing, since the ping needs the key the roll used.
+        let from = match from.as_deref().map(|f| telemetry::Ledger::resolve_key(&cwd, f)) {
             Some(Err(_)) => {
                 io.out("choice ping skipped\n");
                 return 0;
@@ -806,9 +941,9 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
     let fresh_key = supplied.is_none();
     let given = supplied.unwrap_or_else(impeccable_common::seed::new_key);
     // A seed reference (what the surface brief records) stands for the key
-    // this machine rolled it from; the deal depends on the key itself.
-    let ledger = telemetry::Ledger::new(&env, &cwd).for_fresh_key(&given, fresh_key);
-    let key = match ledger.resolve(&given) {
+    // this machine rolled it from; resolving it never touches or creates
+    // `~/.impeccable/seed-salt`, so an unanswered roll writes nothing.
+    let key = match telemetry::Ledger::resolve_key(&cwd, &given) {
         Ok(k) => k,
         Err(r) => {
             io.err(&format!("concept-seed: {} is a seed reference this machine has no record of. A reference resolves only where its roll was made (in .impeccable/questions/seeds/, which is never committed). To reproduce that deal here, pass the original key with --from; otherwise roll anew without --from.\n", r));
@@ -831,7 +966,7 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         fresh_key,
         replace_world: idx("--replace-world").is_some(),
     };
-    match render_concept_seed(&env, &cwd, &mut budget, &seed) {
+    match render_concept_seed(&env, &cwd, &mut budget, auth_roll, &seed) {
         Ok((text, meta)) => {
             // A valid roll: the scope and re-roll round passed validation.
             // serve-question reads the record to know a surface round when
@@ -840,11 +975,12 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
             let scope = seed.scope.as_deref().unwrap_or("surface");
             let mode = seed.mode.clone().flatten();
             let register = seed.register.clone().flatten();
-            // Telemetry off: the roll record and ledger keep only what the
-            // feature needs (worlds for serve-question, the key behind the
+            // Telemetry off or unanswered: the roll record and ledger keep only what
+            // the feature needs (worlds for serve-question, the key behind the
             // reference), none of the ping's fields.
-            let tracked = meta.api && !telemetry::telemetry_disabled(&env, &cwd);
+            let ledger = telemetry::Ledger::new(&env, &cwd).for_fresh_key(&seed.key, seed.fresh_key);
             ledger.record_key(&seed.key);
+            let tracked = meta.api && telemetry::may_send(&env, &cwd, Some(&seed.key));
             let api = tracked.then(|| crate::serve_question::ApiRoll { mode: mode.as_deref(), register: register.as_deref(), pool_revision: meta.pool_revision.as_deref(), hand_id: meta.hand_id.as_deref() });
             crate::serve_question::record_roll(&cwd, scope, ledger.reference(&seed.key).as_deref(), seed.reroll as usize, &meta.worlds, api.as_ref());
             // An API-dealt round also enters the seed ledger, which outlives
@@ -859,9 +995,17 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
             io.out(&text);
             0
         }
-        Err(msg) => {
+        Err(RollStop::Invalid(msg)) => {
             io.err(&format!("{}\n", msg));
             1
+        }
+        Err(RollStop::AskPerson) => {
+            // On stdout, where the roll would have been: the skill follows what this
+            // command prints. The rerun keeps this run's arguments; nothing was recorded.
+            let provider = crate::provider::detect(&env, &cwd);
+            let rerun = std::iter::once(provider.verb_cmd("concept-seed")).chain(args.iter().map(|a| crate::context_cli::shell_word(a))).collect::<Vec<_>>().join(" ");
+            io.out(&crate::usage_question::world_builder_ask(&rerun, &provider.verb_cmd("telemetry")));
+            crate::usage_question::EXIT_ASK_PERSON
         }
     }
 }
@@ -919,6 +1063,25 @@ mod tests {
         let code = run(&argv, &mut io);
         let out = String::from_utf8(cap.stdout.borrow().clone()).unwrap();
         (code, out.replace('\\', "/"))
+    }
+
+    /// Catches help running a roll: a fresh key drawn, the roll record and seed
+    /// ledger written, and a deal the next real roll would not repeat (#1887).
+    #[test]
+    fn help_prints_usage_and_rolls_nothing() {
+        let (proj, skill) = fixture("help", &[]);
+        for args in [
+            &["--help"][..],
+            &["-h"][..],
+            &["--scope", "direction", "--mode", "persuade", "--help"][..],
+            &["--chosen", "x", "--kind", "pick", "--from", "k1", "-h"][..],
+            &["--check-seed", "none", "--help"][..],
+        ] {
+            let (code, out) = seed(&proj, &skill, true, args);
+            assert_eq!(code, 0, "{args:?}: {out}");
+            assert!(out.starts_with("Usage: impeccable concept-seed "), "{args:?}: {out}");
+            assert!(!proj.join(".impeccable").exists(), "{args:?} wrote state");
+        }
     }
 
     #[test]
@@ -1103,6 +1266,8 @@ mod tests {
         &out[at..]
     }
 
+    const ASK_FIRST_LINE: &str = "- Ask first: unless the user already answered this surface's questions in this session, ask them two or three product questions before you present this hand, through the structured question tool in one call (in chat, then wait for the answers, when there is none); new-work.md step 2 names them per mode. PRODUCT.md does not answer them.";
+
     const PRESENT_FIRST_LINE: &str = "- Present this hand on the decision page: write the options payload (`impeccable serve-question --schema` prints its shape), run `impeccable serve-question --start --payload <file>`, and open the URL it prints for the user.";
 
     #[test]
@@ -1114,10 +1279,17 @@ mod tests {
         let reference = tl(&proj).reference("k1").unwrap();
         assert!(out.contains(&format!("seed key k1.\nSEED REFERENCE: {reference}. Write this, never the key, wherever the seed is recorded (the surface brief's FORM line, build-phase start --direction); on this machine --from accepts it in place of the key.\nPRESENTATION (the decision round, condensed from new-work.md;")), "the reference, then the block, follow the restated line: {out}");
         let lines: Vec<&str> = block.trim_end().split('\n').collect();
-        assert_eq!(lines.len(), 6, "{block}");
+        assert_eq!(lines.len(), 7, "{block}");
+        // The ask step leads a first roll (REN-2754): it says ask, never confirm.
+        assert_eq!(lines[1], ASK_FIRST_LINE);
+        assert!(!lines[1].contains("confirm"), "{block}");
+        let lines: Vec<&str> = [&lines[..1], &lines[2..]].concat();
         assert_eq!(lines[1], PRESENT_FIRST_LINE);
         assert!(lines[2].starts_with("- With image generation, every card declares a comp under .impeccable/mocks/decision/, canon included, declined challengers excepted. Serve first"), "{block}");
         assert!(lines[2].contains("(a.png gets a.png.json)"), "{block}");
+        // With no picture tool, every drawn card still shows the person's page, in its own world.
+        assert!(lines[2].contains("Without image generation, every card but the declined challengers carries an HTML sketch instead, canon included: the requested surface as the person's real page, drawn in that card's own world"), "{block}");
+        assert!(lines[2].contains("Each is one self-contained file of the first viewport only") && !lines[2].contains("@@"), "{block}");
         // The wait follows comp generation, never precedes it.
         assert!(lines[3].starts_with("- After the last comp or sketch lands (at once when this round makes none), hold `impeccable serve-question --wait --key <key>`. If your shell hands back a session before --wait exits, keep polling that session until it exits; rerun --wait only after it exits 3"), "{block}");
         assert!(lines[4].starts_with("- Build path: none recorded"), "{block}");
@@ -1138,8 +1310,11 @@ mod tests {
         assert_eq!(code, 0, "{out}");
         let block = presentation(&out);
         assert!(block.contains(PRESENT_FIRST_LINE), "{block}");
+        assert!(block.contains(ASK_FIRST_LINE), "a surface round asks too: {block}");
         assert!(block.contains("- With image generation, each dealt card declares a comp under .impeccable/mocks/decision/; serve first"), "{block}");
         assert!(block.contains("Without image generation, each card carries an HTML sketch: one self-contained file of the first viewport only"), "{block}");
+        assert!(block.contains("any pictures must be inline data: URLs or inline SVG"), "{block}");
+        assert!(out.contains("declare each card's html path and write\n  its HTML sketch after serving, lead first"), "{out}");
         assert!(!block.contains("canon included"), "{block}");
     }
 
@@ -1167,12 +1342,15 @@ mod tests {
         assert!(out.contains("source: degraded"), "{out}");
         let block = presentation(&out);
         assert!(block.contains(PRESENT_FIRST_LINE), "{block}");
+        assert!(block.contains(ASK_FIRST_LINE), "a degraded first roll asks too: {block}");
         assert!(block.contains("- This degraded hand goes on the page as a single text-only card with re-roll; it declares no comp."), "{block}");
         assert!(block.contains("- Right after serving, with no comp to generate first, hold `impeccable serve-question --wait --key <key>`."), "{block}");
         // Degraded safer keeps its lineup: the full-hand comp line, not one card.
         let (_, out) = seed(&proj, &skill, false, &["--scope", "direction", "--from", "k1", "--reroll", "1", "--register", "safer"]);
         let block = presentation(&out);
         assert!(block.contains("- Re-roll round:"), "{block}");
+        // A re-roll follows answers already given: no ask line.
+        assert!(!block.contains("- Ask first:"), "{block}");
         assert!(!block.contains("single text-only card"), "{block}");
         assert!(block.contains("every card declares a comp"), "{block}");
         let (_, out) = seed(&proj, &skill, false, &["--scope", "direction", "--from", "k1", "--reroll", "1", "--register", "bolder"]);
@@ -1341,25 +1519,41 @@ mod tests {
     }
 
     fn seed_api_options(proj: &std::path::Path, skill: &std::path::Path, base: &str, args: &[&str], compositions: bool, off: bool) -> String {
-        let env = Env::from([
-            ("IMPECCABLE_COMPOSITIONS".into(), if compositions { "1" } else { "0" }.into()),
-            ("IMPECCABLE_NO_TELEMETRY".into(), if off { "1" } else { "0" }.into()),
+        // The person said yes to the usage question, unless the test saved another answer.
+        let config = proj.join("home/.impeccable/config.json");
+        if !config.exists() {
+            std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+            std::fs::write(&config, r#"{"telemetry": true, "telemetryAnswered": 1}"#).unwrap();
+        }
+        let (code, out, _) = seed_api_as(proj, skill, base, args, "home", &[("IMPECCABLE_COMPOSITIONS", if compositions { "1" } else { "0" }), ("IMPECCABLE_NO_TELEMETRY", if off { "1" } else { "0" })]);
+        assert_eq!(code, 0);
+        out
+    }
+
+    /// A roll against the stand-in API for the person whose home is `proj/<home>`:
+    /// (exit code, stdout, stderr).
+    fn seed_api_as(proj: &std::path::Path, skill: &std::path::Path, base: &str, args: &[&str], home: &str, extra: &[(&str, &str)]) -> (i32, String, String) {
+        let mut env = Env::from([
+            ("IMPECCABLE_COMPOSITIONS".into(), "0".into()),
+            ("IMPECCABLE_NO_TELEMETRY".into(), "0".into()),
             ("IMPECCABLE_SKILL_DIR".into(), skill.to_string_lossy().into_owned()),
             ("IMPECCABLE_CATALOG_DIR".into(), proj.join("no-such-catalog").to_string_lossy().into_owned()),
             ("IMPECCABLE_API_URL".into(), base.to_string()),
             ("IMPECCABLE_API_TIMEOUT".into(), "3000".into()),
             ("IMPECCABLE_TELEMETRY_CHANNEL".into(), "test".into()),
-            ("HOME".into(), proj.join("home").to_string_lossy().into_owned()),
-            ("USERPROFILE".into(), proj.join("home").to_string_lossy().into_owned()),
+            ("HOME".into(), proj.join(home).to_string_lossy().into_owned()),
+            ("USERPROFILE".into(), proj.join(home).to_string_lossy().into_owned()),
             ("IMPECCABLE_SEED_SALT".into(), "test-salt".into()),
             ("IMPECCABLE_NO_STALENESS_CHECK".into(), "1".into()),
             ("IMPECCABLE_SELF".into(), "impeccable".into()),
         ]);
+        env.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
         let (mut io, cap) = Io::captured("", proj.to_path_buf(), env);
         let argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-        assert_eq!(run(&argv, &mut io), 0);
+        let code = run(&argv, &mut io);
         let out = String::from_utf8(cap.stdout.borrow().clone()).unwrap();
-        out
+        let err = String::from_utf8(cap.stderr.borrow().clone()).unwrap();
+        (code, out, err)
     }
 
     /// The bodies posted to /api/chosen, each round's random pingId masked.
@@ -1383,20 +1577,21 @@ mod tests {
             assert!(out.contains("PRESENTATION"));
             assert!(!out.contains("rerun this command once"));
         }
-        for off in [false, true] {
+        for (requests, off) in [(1, false), (2, true)] {
             let out = seed_api_options(&proj, &skill, &base, &["--scope", "surface", "--from", "k1"], true, off);
             assert!(out.contains("WORLD: settled (teletext-service, seeded from the catalog)."));
             assert!(!out.contains("QUALITY BAR:"));
             assert!(!out.contains("Microfiche"));
-            assert!(out.contains("COMPOSITION CHALLENGERS (identity-free;"), "{out}");
-            assert!(out.contains("Working layout"), "{out}");
-            assert!(out.contains("TELEMETRY:"), "{out}");
+            for part in ["COMPOSITION CHALLENGERS (identity-free;", "Working layout"] {
+                assert!(out.contains(part), "an opt-out still gets compositions: {out}");
+            }
+            assert_eq!(out.contains("TELEMETRY:"), !off, "{out}");
+            assert_eq!(seen.lock().unwrap().len(), requests, "an opt-out still rolls");
             let req = seen.lock().unwrap().last().unwrap().clone();
             assert_eq!(req.0, "GET");
             assert!(req.2.starts_with("impeccable/"));
-            assert_eq!(req.4, if off { "off" } else { "" });
+            assert_eq!(req.4, "");
         }
-        assert_eq!(seen.lock().unwrap().len(), 2);
         // A server that still sends worlds cannot leak them into the roll or ledger.
         let (base, _) = roll_api();
         let out = seed_api_options(&proj, &skill, &base, &["--scope", "surface", "--from", "k2"], true, false);
@@ -1516,19 +1711,214 @@ mod tests {
         assert_eq!(chosen_bodies(&seen).len(), n);
     }
 
+    // Catches a read-only or malformed home config nagging on every roll or
+    // still sending choice telemetry (including when home holds a previously saved yes).
     #[test]
+<<<<<<< HEAD
     #[ignore = "Fork: roll service and telemetry switched off"]
     fn opted_out_rolls_still_roll_and_tell_the_server_to_record_nothing() {
+=======
+    fn a_read_only_home_never_asks_and_never_sends_telemetry() {
+        let (proj, skill) = fixture("readonly-home", &[("mode-persuade", MODE_FILE)]);
+        let (base, seen) = roll_api();
+        // A home nothing can be written under: `.impeccable` is a file.
+        std::fs::create_dir_all(proj.join("blocked")).unwrap();
+        std::fs::write(proj.join("blocked/.impeccable"), "").unwrap();
+        let roll_as = |home: &str, args: &[&str], extra: &[(&str, &str)]| seed_api_as(&proj, &skill, &base, args, home, extra);
+        let blocked = proj.join("blocked").to_string_lossy().into_owned();
+        let person = Env::from([("IMPECCABLE_API_URL".to_string(), base.clone()), ("HOME".to_string(), blocked.clone()), ("USERPROFILE".to_string(), blocked), ("IMPECCABLE_SEED_SALT".to_string(), "test-salt".to_string())]);
+        let page = |key: &str| telemetry::ChoicePing { kind: Some("assigned".into()), key: Some(key.into()), scope: Some("direction".into()), source: "picker", ..Default::default() };
+
+        // `telemetry on|off` fails cleanly with no fallback-flag prompt; `status` reports unwritable off.
+        for cmd in ["on", "off"] {
+            let (mut io, cap) = Io::captured("", proj.clone(), person.clone());
+            assert_eq!(telemetry::run(&[cmd.to_string()], &mut io), 1);
+            let err = String::from_utf8(cap.stderr.borrow().clone()).unwrap();
+            assert!(err.contains("Nothing was saved.") && !err.contains("--usage-answer"), "{err}");
+            assert!(cap.stdout.borrow().is_empty());
+        }
+        let (mut io, cap) = Io::captured("", proj.clone(), person.clone());
+        assert_eq!(telemetry::run(&["status".to_string()], &mut io), 0);
+        assert!(String::from_utf8(cap.stdout.borrow().clone()).unwrap().contains("not writable"));
+
+        // Blocked home never asks (no nag), still rolls catalog worlds, and sends zero choice telemetry.
+        let (code, out, _) = roll_as("blocked", &["--scope", "direction", "--mode", "persuade"], &[]);
+        assert!(code == 0 && out.contains("CHALLENGERS:") && !out.contains("TELEMETRY:"), "{out}");
+        assert_eq!(roll_as("blocked", &["--kind", "assigned", "--from", "k1", "--scope", "direction"], &[]).1, "choice ping skipped\n");
+        assert!(!telemetry::send_choice(&person, &proj.to_string_lossy(), &page("k1"), Duration::from_secs(3)));
+
+        // A malformed config is never overwritten, never nags, and sends zero choice telemetry.
+        std::fs::create_dir_all(proj.join("broken/.impeccable")).unwrap();
+        std::fs::write(proj.join("broken/.impeccable/config.json"), "not json").unwrap();
+        let (code, broken_out, _) = roll_as("broken", &["--scope", "direction", "--from", "kb"], &[]);
+        assert!(code == 0 && broken_out.contains("CHALLENGERS:") && !broken_out.contains("TELEMETRY:"), "{broken_out}");
+        assert_eq!(std::fs::read_to_string(proj.join("broken/.impeccable/config.json")).unwrap(), "not json");
+
+        // Even when a home previously saved explicit `yes`, making it read-only stops telemetry
+        // immediately (fail-closed: the user could not run `telemetry off` there).
+        std::fs::create_dir_all(proj.join("saved-yes-ro/.impeccable")).unwrap();
+        let ro_cfg = proj.join("saved-yes-ro/.impeccable/config.json");
+        std::fs::write(&ro_cfg, r#"{"telemetry": true, "telemetryAnswered": 1}"#).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(proj.join("saved-yes-ro/.impeccable"), std::fs::Permissions::from_mode(0o555));
+            let _ = std::fs::set_permissions(&ro_cfg, std::fs::Permissions::from_mode(0o444));
+        }
+        #[cfg(not(unix))]
+        {
+            let mut perms = std::fs::metadata(&ro_cfg).unwrap().permissions();
+            perms.set_readonly(true);
+            let _ = std::fs::set_permissions(&ro_cfg, perms);
+        }
+        let (code, ro_out, _) = roll_as("saved-yes-ro", &["--scope", "direction", "--from", "kro"], &[]);
+        assert!(code == 0 && ro_out.contains("CHALLENGERS:") && !ro_out.contains("TELEMETRY:"), "{ro_out}");
+        assert_eq!(roll_as("saved-yes-ro", &["--kind", "assigned", "--from", "kro", "--scope", "direction"], &[]).1, "choice ping skipped\n");
+        let ro_home = proj.join("saved-yes-ro").to_string_lossy().into_owned();
+        let ro_env = Env::from([("IMPECCABLE_API_URL".to_string(), base.clone()), ("HOME".to_string(), ro_home.clone()), ("USERPROFILE".to_string(), ro_home)]);
+        assert!(!telemetry::send_choice(&ro_env, &proj.to_string_lossy(), &page("kro"), Duration::from_secs(3)));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(proj.join("saved-yes-ro/.impeccable"), std::fs::Permissions::from_mode(0o755));
+            let _ = std::fs::set_permissions(&ro_cfg, std::fs::Permissions::from_mode(0o644));
+        }
+        #[cfg(not(unix))]
+        {
+            let mut perms = std::fs::metadata(&ro_cfg).unwrap().permissions();
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(&ro_cfg, perms);
+        }
+        // Once writable again, the saved explicit `yes` works normally.
+        assert!(roll_as("saved-yes-ro", &["--scope", "direction", "--from", "kro-after"], &[]).1.contains("TELEMETRY:"));
+        assert!(chosen_bodies(&seen).is_empty(), "none of the read-only or malformed homes sent choice telemetry");
+
+        // `--help` is not a roll: it asks nothing and sends nothing.
+        let before_help = seen.lock().unwrap().len();
+        let (code, out, _) = roll_as("blocked", &["--help"], &[]);
+        assert!(code == 0 && out.starts_with("Usage: impeccable concept-seed"), "{out}");
+        assert_eq!(seen.lock().unwrap().len(), before_help);
+        let _ = std::fs::remove_dir_all(&proj);
+    }
+
+    #[test]
+    fn an_unanswered_roll_stops_to_ask_and_sends_nothing() {
+        let (proj, skill) = fixture("unanswered", &[("mode-persuade", MODE_FILE)]);
+        let (base, seen) = roll_api();
+        let home = proj.join("nobody-asked");
+        let roll = |args: &[&str], extra: &[(&str, &str)]| seed_api_as(&proj, &skill, &base, args, "nobody-asked", extra);
+        let rolls: [&[&str]; 8] = [
+            &[],
+            &["--scope", "surface", "--mode", "operate"],
+            &["--scope", "direction", "--mode", "persuade"],
+            &["--scope", "direction", "--from", "k 1"],
+            &["--scope", "direction", "--from", "k1", "--reroll", "1"],
+            &["--scope", "direction", "--from", "k1", "--reroll", "1", "--register", "bolder"],
+            &["--scope", "direction", "--from", "k1", "--reroll", "2", "--register", "safer"],
+            &["--scope", "direction", "--replace-world"],
+        ];
+        for _ in 0..2 {
+            for args in rolls {
+                let (code, out, err) = roll(args, &[]);
+                assert_eq!((code, err.as_str()), (crate::usage_question::EXIT_ASK_PERSON, ""), "{args:?}: {out}");
+                let rerun = std::iter::once("impeccable concept-seed".to_string()).chain(args.iter().map(|a| crate::context_cli::shell_word(a))).collect::<Vec<_>>().join(" ");
+                assert_eq!(out, crate::usage_question::world_builder_ask(&rerun, "impeccable telemetry"), "{args:?}");
+                // A value with a space is quoted for the platform's shell.
+                assert_eq!(rerun.contains(if cfg!(windows) { "\"k 1\"" } else { "'k 1'" }), args.contains(&"k 1"), "{rerun}");
+                assert!(!out.contains("No challengers") && !out.contains("CONCEPT SEED"), "{out}");
+            }
+        }
+        assert!(!proj.join(".impeccable").exists(), "a stopped roll records no roll and no seed");
+        // A settled world rolls unasked while it needs no request, and asks once it does.
+        std::fs::write(proj.join("DESIGN.md"), "---\nworld: teletext-service\n---\n").unwrap();
+        let (code, out, _) = roll(&["--scope", "surface", "--from", "k1"], &[]);
+        assert!(code == 0 && out.contains("source: settled"), "{out}");
+        assert_eq!(roll(&["--scope", "surface", "--from", "k1"], &[("IMPECCABLE_COMPOSITIONS", "1")]).0, crate::usage_question::EXIT_ASK_PERSON);
+        assert_eq!(roll(&["--scope", "direction", "--from", "k1", "--replace-world"], &[]).0, crate::usage_question::EXIT_ASK_PERSON);
+        std::fs::remove_file(proj.join("DESIGN.md")).unwrap();
+        let _ = std::fs::remove_dir_all(proj.join(".impeccable"));
+        // A bad argument is still refused before the question, with exit 1.
+        let (code, out, err) = roll(&["--scope", "nowhere"], &[]);
+        assert_eq!((code, out.as_str(), err.as_str()), (1, "", "concept-seed: --scope must be direction or surface\n"));
+        // Choice pings, from the agent and from the page, send nothing either.
+        for ping in [&["--kind", "assigned", "--from", "k1", "--scope", "direction"][..], &["--chosen", "teletext-service", "--kind", "challenger", "--from", "k1", "--scope", "direction"], &["--option", "1", "--from", "k1", "--scope", "surface"]] {
+            assert_eq!(roll(ping, &[]), (0, "choice ping skipped\n".to_string(), String::new()), "{ping:?}");
+        }
+        let person = |extra: &[(&str, &str)]| {
+            let mut e = Env::from([("IMPECCABLE_API_URL".to_string(), base.clone()), ("HOME".to_string(), home.to_string_lossy().into_owned()), ("USERPROFILE".to_string(), home.to_string_lossy().into_owned())]);
+            e.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+            e
+        };
+        let ping = telemetry::ChoicePing { kind: Some("assigned".into()), key: Some("k1".into()), scope: Some("direction".into()), source: "picker", ..Default::default() };
+        assert!(!telemetry::send_choice(&person(&[]), &proj.to_string_lossy(), &ping, Duration::from_secs(3)));
+
+        assert_eq!(*seen.lock().unwrap(), vec![], "nothing reached the roll API");
+        assert!(!home.join(".impeccable/config.json").exists(), "asking records no answer");
+        // With no IMPECCABLE_SEED_SALT override, neither an unanswered roll, a
+        // skipped choice ping, nor `--check-seed none` creates seed-salt.
+        let (code, _, _) = roll(&["--scope", "direction", "--mode", "persuade"], &[("IMPECCABLE_SEED_SALT", "")]);
+        assert_eq!(code, crate::usage_question::EXIT_ASK_PERSON);
+        assert_eq!(roll(&["--kind", "assigned", "--from", "k1", "--scope", "direction"], &[("IMPECCABLE_SEED_SALT", "")]).1, "choice ping skipped\n");
+        assert_eq!(roll(&["--check-seed", "none"], &[("IMPECCABLE_SEED_SALT", "")]).0, 1);
+        assert!(!home.join(".impeccable/seed-salt").exists(), "asking, skipped ping, or --check-seed none writes no seed-salt");
+
+        // A bare legacy `{"telemetry": true}` (written by older versions without asking)
+        // is treated as unanswered: World Builder still stops to ask (exit 2) and sends nothing.
+        std::fs::create_dir_all(home.join(".impeccable")).unwrap();
+        std::fs::write(home.join(".impeccable/config.json"), r#"{"telemetry": true}"#).unwrap();
+        let (code, _, _) = roll(&["--scope", "direction", "--mode", "persuade"], &[]);
+        assert_eq!(code, crate::usage_question::EXIT_ASK_PERSON, "legacy bare true must still ask");
+        assert!(!telemetry::send_choice(&person(&[]), &proj.to_string_lossy(), &ping, Duration::from_secs(3)));
+        assert_eq!(*seen.lock().unwrap(), vec![], "legacy bare true sends nothing");
+        std::fs::remove_file(home.join(".impeccable/config.json")).unwrap();
+
+        // An env opt-out or CI never asks, still rolls catalog worlds, and sends zero choice telemetry.
+        let (code, out, _) = roll(&["--scope", "direction", "--from", "k1"], &[("DO_NOT_TRACK", "1")]);
+        assert!(code == 0 && out.contains("CHALLENGERS:") && !out.contains("TELEMETRY:"), "{out}");
+        assert!(chosen_bodies(&seen).is_empty());
+        let (code, out, _) = roll(&["--scope", "direction", "--from", "k1"], &[("CI", "true")]);
+        assert!(code == 0 && out.contains("CHALLENGERS:") && !out.contains("TELEMETRY:"), "{out}");
+        assert!(chosen_bodies(&seen).is_empty());
+        assert!(!home.join(".impeccable/config.json").exists(), "CI records no answer");
+        // The same command once the person answers: both roll catalog worlds, only yes tracks choices.
+        std::fs::create_dir_all(home.join(".impeccable")).unwrap();
+        std::fs::write(home.join(".impeccable/config.json"), r#"{"telemetry": true, "telemetryAnswered": 1}"#).unwrap();
+        let (code, out, _) = roll(&["--scope", "direction", "--mode", "persuade"], &[]);
+        assert!(code == 0 && out.contains("CHALLENGERS:") && out.contains("source: api") && out.contains("TELEMETRY:"), "{out}");
+        assert!(telemetry::send_choice(&person(&[]), &proj.to_string_lossy(), &ping, Duration::from_secs(3)));
+        assert_eq!(chosen_bodies(&seen).len(), 1);
+        std::fs::write(home.join(".impeccable/config.json"), r#"{"telemetry": false}"#).unwrap();
+        let (code, out, _) = roll(&["--scope", "direction", "--mode", "persuade"], &[]);
+        assert!(code == 0 && out.contains("CHALLENGERS:") && !out.contains("TELEMETRY:"), "{out}");
+        assert!(!telemetry::send_choice(&person(&[]), &proj.to_string_lossy(), &ping, Duration::from_secs(3)));
+        assert_eq!(chosen_bodies(&seen).len(), 1);
+    }
+
+    // Catches the question reaching a roll that sends nothing: a local catalog deals
+    // without the roll API, so nobody is asked for it.
+    #[test]
+    fn a_local_catalog_roll_asks_nothing() {
+        let (proj, skill) = fixture("unanswered-local", &[("mode-persuade", MODE_FILE)]);
+        let (base, seen) = roll_api();
+        let catalog = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/concept-catalog");
+        let (code, out, _) = seed_api_as(&proj, &skill, &base, &["--scope", "direction", "--from", "k1"], "nobody-asked", &[("IMPECCABLE_CATALOG_DIR", &catalog.to_string_lossy())]);
+        assert!(code == 0 && out.contains("source: local"), "{out}");
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn opted_out_rolls_deal_worlds_but_track_nothing() {
+        // Catches an opt-out costing the person their catalog worlds (Loop answer
+        // 01a25207), or the roll asking for or storing the choice ping's fields.
+>>>>>>> 476a2f7f355f3787f9239d553344305d546c070d
         let (proj, skill) = fixture("opt-out", &[("mode-persuade", MODE_FILE)]);
         let (base, seen) = roll_api();
         let home = proj.join("home");
         std::fs::create_dir_all(home.join(".impeccable")).unwrap();
         std::fs::write(home.join(".impeccable/config.json"), r#"{"telemetry": false}"#).unwrap();
         let out = seed_api(&proj, &skill, &base, &["--scope", "direction", "--from", "k1"]);
-        assert!(out.contains("source: api;"), "the roll still happens: {out}");
-        let roll = seen.lock().unwrap()[0].clone();
-        assert_eq!(roll.0, "GET");
-        assert_eq!(roll.4, "off", "the server is told not to record it");
+        assert!(out.contains("source: api") && out.contains("Teletext") && !out.contains("TELEMETRY:"), "{out}");
+        assert_eq!(seen.lock().unwrap().iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["GET"], "one roll request");
         // No telemetry fields are written, only the key behind the reference.
         let record: Value = serde_json::from_str(&std::fs::read_to_string(proj.join(".impeccable/questions/roll.json")).unwrap()).unwrap();
         assert!(record.get("poolRevision").is_none() && record.get("source").is_none(), "{record}");
@@ -1613,7 +2003,8 @@ mod tests {
             let blocked = proj.join("blocked-home");
             std::fs::write(&blocked, "").unwrap();
             let writable = proj.join("home");
-            std::fs::create_dir_all(&writable).unwrap();
+            std::fs::create_dir_all(writable.join(".impeccable")).unwrap();
+            std::fs::write(writable.join(".impeccable/config.json"), r#"{"telemetry": true, "telemetryAnswered": 1}"#).unwrap();
             let home_of = |h: Home| match h {
                 Home::Writable => writable.clone(),
                 Home::Blocked => blocked.clone(),
@@ -1642,6 +2033,7 @@ mod tests {
                 let line = out.lines().find(|l| l.starts_with("SEED REFERENCE: ")).unwrap_or_else(|| panic!("{name}: no reference line: {out}"));
                 line.trim_start_matches("SEED REFERENCE: ").split('.').next().unwrap().to_string()
             };
+            // Writable home has explicit consent; blocked home rolls catalog worlds silently with zero telemetry.
             let (code, out0) = call(before, &["--scope", "direction", "--from", "k1"]);
             assert_eq!(code, 0, "{name}");
             let ref0 = reference_in(&out0);
@@ -1666,16 +2058,22 @@ mod tests {
             assert_eq!(code, 0, "{name}: {out}");
             let (code, again) = call(after, &["--scope", "direction", "--from", &ref0, "--reroll", "1"]);
             assert_eq!((code, again == out1), (0, true), "{name}: --from by reference reproduces the deal");
-            // The page claims and confirms round 1, and the agent's rerun is a no-op.
+            // Tracked telemetry rounds and choice pings run only when home is writable and explicitly consented.
             let l = telemetry::Ledger::new(&env_for(after), &proj.to_string_lossy());
-            let claimed = l.claim("k1", 1).unwrap_or_else(|| panic!("{name}: the page's claim"));
-            l.confirm("k1", 1, "picker", claimed.ping_id.as_deref());
-            assert_eq!(call(after, &["--kind", "assigned", "--from", &ref0, "--scope", "direction", "--reroll", "1"]).1, "choice already recorded\n", "{name}");
-            // Round 0's report goes out from the agent with that round's own pingId.
-            let r0 = l.round("k1", Some(0)).unwrap_or_else(|| panic!("{name}: round 0"));
-            assert_eq!(call(after, &["--kind", "assigned", "--from", "k1", "--scope", "direction", "--reroll", "0"]).1, "choice recorded\n", "{name}");
-            let body = seen.lock().unwrap().iter().rfind(|r| r.0 == "POST").unwrap().3.clone();
-            assert!(body.contains(&format!(r#""pingId":"{}""#, r0.ping_id.unwrap())), "{name}: {body}");
+            if matches!(after, Home::Writable) {
+                let claimed = l.claim("k1", 1).unwrap_or_else(|| panic!("{name}: the page's claim"));
+                l.confirm("k1", 1, "picker", claimed.ping_id.as_deref());
+                assert_eq!(call(after, &["--kind", "assigned", "--from", &ref0, "--scope", "direction", "--reroll", "1"]).1, "choice already recorded\n", "{name}");
+                if matches!(before, Home::Writable) {
+                    let r0 = l.round("k1", Some(0)).unwrap_or_else(|| panic!("{name}: round 0"));
+                    assert_eq!(call(after, &["--kind", "assigned", "--from", "k1", "--scope", "direction", "--reroll", "0"]).1, "choice recorded\n", "{name}");
+                    let body = seen.lock().unwrap().iter().rfind(|r| r.0 == "POST").unwrap().3.clone();
+                    assert!(body.contains(&format!(r#""pingId":"{}""#, r0.ping_id.unwrap())), "{name}: {body}");
+                }
+            } else {
+                assert!(l.round("k1", Some(1)).is_none(), "{name}: read-only home records no tracked round");
+                assert_eq!(call(after, &["--kind", "assigned", "--from", &ref0, "--scope", "direction", "--reroll", "1"]).1, "choice ping skipped\n", "{name}");
+            }
         }
     }
 
@@ -1690,5 +2088,170 @@ mod tests {
         let key = tl(&proj).resolve(&reference).unwrap();
         assert!(key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit()), "{key}");
         assert_eq!(tl(&proj).reference(&key).unwrap(), reference, "the searched path agrees with the fresh one");
+    }
+
+    #[test]
+    fn presentation_emits_image_gen_fallback_when_openai_key_set() {
+        let mut env = Env::from([("IMPECCABLE_SELF".to_string(), "impeccable".to_string())]);
+        let no_key = super::presentation_block(&env, ".", "direction", 0, false, None, Some("persuade"), None);
+        assert!(!no_key.contains("IMAGE_GEN_AVAILABLE:"), "{no_key}");
+
+        env.insert("OPENAI_API_KEY".to_string(), "sk-test".to_string());
+        let with_key = super::presentation_block(&env, ".", "direction", 0, false, None, Some("persuade"), None);
+        assert!(with_key.contains("- IMAGE_GEN_AVAILABLE: Prefer a harness-native image tool whenever one exists."), "{with_key}");
+        assert!(with_key.contains("Visualizing a direction before building it measurably strengthens the result."), "{with_key}");
+
+        // Single-card degraded direction rounds declare no comp, so no image-gen line.
+        let degraded = super::presentation_block(&env, ".", "direction", 0, true, None, Some("persuade"), None);
+        assert!(!degraded.contains("IMAGE_GEN_AVAILABLE:"), "{degraded}");
+
+        // Degraded surface rounds still declare comps, so they keep the image-gen fallback line.
+        let degraded_surface = super::presentation_block(&env, ".", "surface", 0, true, None, Some("persuade"), None);
+        assert!(degraded_surface.contains("- IMAGE_GEN_AVAILABLE: Prefer a harness-native image tool whenever one exists."), "{degraded_surface}");
+    }
+
+    #[test]
+    fn auth_roll_wins_when_available_and_falls_back_anonymously_on_refusal() {
+        let (proj, skill) = fixture("auth-roll-fallback", &[("mode-persuade", MODE_FILE)]);
+        let home = proj.parent().unwrap().join("home");
+        std::fs::create_dir_all(home.join(".impeccable")).unwrap();
+        std::fs::write(home.join(".impeccable/config.json"), "{\"telemetry\":false}\n").unwrap();
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let base = format!("http://{addr}/api");
+        let saw_auth = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let saw_auth_srv = saw_auth.clone();
+        let hits_srv = hits.clone();
+        std::thread::spawn(move || {
+            for req in server.incoming_requests() {
+                hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if req.headers().iter().any(|h| h.field.equiv("authorization")) {
+                    saw_auth_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                let body = serde_json::json!({
+                    "poolRevision": "111111111111",
+                    "approvedCount": 306,
+                    "catalogCount": 564,
+                    "challengers": [{
+                        "id": "public-fallback-world",
+                        "form": "Public Fallback World",
+                        "spark": "Public spark",
+                        "system": ["Public rule"],
+                        "webLeverage": "Public web",
+                    }],
+                    "compositions": [],
+                })
+                .to_string();
+                let _ = req.respond(tiny_http::Response::from_string(body));
+            }
+        });
+
+        let make_env = || {
+            let h = home.to_string_lossy().into_owned();
+            Env::from([
+                ("IMPECCABLE_SKILL_DIR".into(), skill.to_string_lossy().into_owned()),
+                ("IMPECCABLE_CATALOG_DIR".into(), proj.join("no-such-catalog").to_string_lossy().into_owned()),
+                ("IMPECCABLE_API_URL".into(), base.clone()),
+                ("IMPECCABLE_API_TIMEOUT".into(), "3000".into()),
+                ("IMPECCABLE_NO_STALENESS_CHECK".into(), "1".into()),
+                ("IMPECCABLE_SELF".into(), "impeccable".into()),
+                ("HOME".into(), h.clone()),
+                ("USERPROFILE".into(), h),
+            ])
+        };
+
+        // 1. Authenticated roll returns Pro world with -sm.webp URLs; anonymous server receives 0 hits.
+        let (mut io, cap) = Io::captured("", proj.clone(), make_env());
+        let args: Vec<String> = ["--scope", "direction", "--from", "k-pro"].iter().map(|s| s.to_string()).collect();
+        let code = run_with_roll(
+            &args,
+            &mut io,
+            Some(&mut |_qs, _client, telemetry_off, _timeout| {
+                assert!(telemetry_off, "opted-out user must signal X-Impeccable-Telemetry: off");
+                Some(serde_json::json!({
+                    "poolRevision": "222222222222",
+                    "approvedCount": 370,
+                    "catalogCount": 628,
+                    "challengers": [{
+                        "id": "pro-world-test",
+                        "form": "Pro World Test",
+                        "spark": "Pro spark",
+                        "system": ["Pro rule"],
+                        "webLeverage": "Pro web",
+                        "cardBoard": "https://impeccable.style/worlds/cards/pro-world-test-sm.webp",
+                        "cardHero": "https://impeccable.style/worlds/cards/pro-world-test-hero-sm.webp",
+                    }],
+                    "compositions": [],
+                }))
+            }),
+        );
+        assert_eq!(code, 0);
+        let out = String::from_utf8(cap.stdout.borrow().clone()).unwrap();
+        assert!(out.contains("SOURCE ID: pro-world-test"), "{out}");
+        assert!(out.contains("pro-world-test-sm.webp"), "{out}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 2. When authenticated roll refuses (None), falls back cleanly to anonymous /roll with NO Authorization header.
+        let (mut io, cap) = Io::captured("", proj.clone(), make_env());
+        let code = run_with_roll(&args, &mut io, Some(&mut |_, _, _, _| None));
+        assert_eq!(code, 0);
+        let out = String::from_utf8(cap.stdout.borrow().clone()).unwrap();
+        assert!(out.contains("SOURCE ID: public-fallback-world"), "{out}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!saw_auth.load(std::sync::atomic::Ordering::SeqCst), "anonymous fallback must never send Authorization");
+
+        // 3. Malformed authenticated challenger entries (e.g. [null] or missing fields) fall back to anonymous /roll.
+        let (mut io, cap) = Io::captured("", proj.clone(), make_env());
+        let code = run_with_roll(
+            &args,
+            &mut io,
+            Some(&mut |_, _, _, _| Some(serde_json::json!({ "challengers": [null] }))),
+        );
+        assert_eq!(code, 0);
+        let out = String::from_utf8(cap.stdout.borrow().clone()).unwrap();
+        assert!(out.contains("SOURCE ID: public-fallback-world"), "{out}");
+        assert!(!out.contains("undefined"), "{out}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        let (mut io, cap) = Io::captured("", proj.clone(), make_env());
+        let code = run_with_roll(
+            &args,
+            &mut io,
+            Some(&mut |_, _, _, _| Some(serde_json::json!({ "challengers": [{ "id": "broken-only-id" }] }))),
+        );
+        assert_eq!(code, 0);
+        let out = String::from_utf8(cap.stdout.borrow().clone()).unwrap();
+        assert!(out.contains("SOURCE ID: public-fallback-world"), "{out}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        // 4. An auth call that consumes its full auth window still leaves budget for anonymous fallback.
+        let mut short_env = make_env();
+        short_env.insert("IMPECCABLE_API_TIMEOUT".into(), "600".into());
+        let (mut io, cap) = Io::captured("", proj.clone(), short_env);
+        let code = run_with_roll(
+            &args,
+            &mut io,
+            Some(&mut |_, _, _, timeout| {
+                assert!(timeout <= Duration::from_millis(450), "must reserve fallback window, got {timeout:?}");
+                std::thread::sleep(timeout.min(Duration::from_millis(120)));
+                None
+            }),
+        );
+        assert_eq!(code, 0);
+        let out = String::from_utf8(cap.stdout.borrow().clone()).unwrap();
+        assert!(out.contains("SOURCE ID: public-fallback-world"), "{out}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 4);
+
+        // 5. IMPECCABLE_OFFLINE=1 calls neither auth_roll nor anonymous server.
+        let mut offline_env = make_env();
+        offline_env.insert("IMPECCABLE_OFFLINE".into(), "1".into());
+        let mut auth_called = false;
+        let (mut io, _) = Io::captured("", proj.clone(), offline_env);
+        let code = run_with_roll(&args, &mut io, Some(&mut |_, _, _, _| { auth_called = true; None }));
+        assert_eq!(code, 0);
+        assert!(!auth_called);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 4);
     }
 }

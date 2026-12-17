@@ -11,6 +11,7 @@ export const OPT_IN_SUITES = [
   'skill-activation',
   'skill-workflow',
   'live-svelte-adapter-deepseek',
+  'live-vue-accept',
 ];
 
 const COMMON_INFRA_PATTERNS = [
@@ -34,7 +35,7 @@ export const SUITES = {
       /^crates\/context\/assets\/component-review\.js$/,
       ...COMMON_INFRA_PATTERNS,
       /^scripts\/(?!build-extension)/,
-      /^skill\/(SKILL\.src\.md|agents\/|reference\/|scripts\/|hermes-plugin\/)/,
+      /^skill\/(SKILL\.src\.md|agents\/|reference\/|scripts\/|hermes-plugin\/|pi-extension\/)/,
       /^ENGINE_VERSION$/,
       /^README(\.npm)?\.md$/,
       /^vscode\//,
@@ -75,16 +76,31 @@ export const SUITES = {
         timeoutMs: 180000,
         files: [
           'tests/ci-test-plan.test.mjs',
+          'tests/ci-rust-packages.test.mjs',
           'tests/rust-test-selection.test.mjs',
           'tests/cli-shim.test.mjs',
           'tests/check-engine-release.test.mjs',
           'tests/check-loop-release.test.mjs',
+<<<<<<< HEAD
           'tests/launcher.test.mjs',
+=======
+          'tests/check-release-environment.test.mjs',
+          'tests/launcher-download.test.mjs',
+>>>>>>> 476a2f7f355f3787f9239d553344305d546c070d
           'tests/publish-platform-packages.test.mjs',
+          'tests/try-branch.test.mjs',
+          'tests/release-gates.test.mjs',
+          'tests/release-publish-engine.test.mjs',
+          'tests/release-publish-skill.test.mjs',
+          'tests/archive-patch.test.mjs',
+          'tests/release-pro.test.mjs',
+          'tests/release-finish.test.mjs',
+          'tests/release-promote.test.mjs',
           'tests/github-sheriff.test.mjs',
           'tests/hook-build.test.mjs',
           'tests/hook-build-windows.test.mjs',
           'tests/hermes-plugin.test.mjs',
+          'tests/pi-extension.test.mjs',
           'tests/openai-plugin.test.mjs',
           'tests/cursor-plugin.test.mjs',
           'tests/motion-capture.test.mjs',
@@ -114,7 +130,7 @@ export const SUITES = {
       /^tests\/oracle\//,
       /^tests\/fixtures\//,
       /^tests\/lib\/engine-bin\.mjs$/,
-      /^skill\/(reference\/|scripts\/)/,
+      /^skill\/(scripts\/|reference\/(ios|android)\.md$)/,
     ],
     commands: [
       {
@@ -125,12 +141,13 @@ export const SUITES = {
     ],
   },
   detector: {
-    description: 'Extension packaging and DevTools report checks (the rule logic itself is covered by the crate tests and the oracle).',
+    description: 'Extension packaging, detector, report and walk checks (the rule logic itself is covered by the crate tests and the oracle).',
     triggers: [
       ...COMMON_INFRA_PATTERNS,
-      /^extension\/(background|content|detector|devtools|offscreen|popup|shared|manifest\.json)/,
+      /^extension\/(account|background|content|detector|fonts|offscreen|popup|shared|walks|manifest\.json)/,
       /^scripts\/build-extension\.js$/,
-      /^tests\/extension-(build|devtools|report|popup)\.test\.mjs$/,
+      /^scripts\/lib\/extension-manifests\.js$/,
+      /^tests\/extension-(account|build|checks|report|popup|walks|live|loop|agent|agent-pro)\.test\.mjs$/,
       /^browser-bundle\//,
       // Everything `cargo xtask bundle` reads: the rules and the registry
       // rows (core, foundation), the wasm module (wasm), the assembly and the
@@ -145,7 +162,7 @@ export const SUITES = {
     commands: [
       {
         runner: 'node',
-        files: ['tests/extension-build.test.mjs', 'tests/extension-devtools.test.mjs', 'tests/extension-report.test.mjs', 'tests/extension-popup.test.mjs'],
+        files: ['tests/extension-build.test.mjs', 'tests/extension-checks.test.mjs', 'tests/extension-report.test.mjs', 'tests/extension-popup.test.mjs', 'tests/extension-walks.test.mjs', 'tests/extension-account.test.mjs', 'tests/extension-agent.test.mjs', 'tests/extension-agent-pro.test.mjs', 'tests/extension-live.test.mjs', 'tests/extension-loop.test.mjs'],
       },
     ],
   },
@@ -158,6 +175,7 @@ export const SUITES = {
       /^tests\/lib\/engine-bin\.mjs$/,
       /^tests\/live-agent-target\.test\.mjs$/,
       /^tests\/live-boot-fastpath\.test\.mjs$/,
+      /^tests\/live-exit\.test\.mjs$/,
     ],
     commands: [
       {
@@ -169,6 +187,7 @@ export const SUITES = {
           'tests/live-browser-ignores.test.mjs',
           'tests/live-browser-session.test.mjs',
           'tests/live-browser-source.test.mjs',
+          'tests/live-exit.test.mjs',
           'tests/live-e2e-agent-output.test.mjs',
           'tests/live-e2e-cli-options.test.mjs',
           'tests/live-e2e-llm-agent.test.mjs',
@@ -258,7 +277,7 @@ export const SUITES = {
       /^tests\/new-work-e2e(\.test\.mjs|\/)/,
       /^tests\/review-theme\.test\.mjs$/,
       /^ui\/component-review\//,
-      /^crates\/context\/src\/(question_page|serve_question)\.rs$/,
+      /^crates\/context\/src\/(question_page\.(rs|html)|serve_question\.rs)$/,
       /^crates\/context\/src\/component_review\/server\.rs$/,
     ],
     commands: [
@@ -355,7 +374,24 @@ export const SUITES = {
         wallClockMs: 3_600_000,
         files: ['tests/skill-workflow/full-build.test.mjs'],
       },
+      // REN-1952's seed walk: skips unless SEED_WALK_SEED and SEED_WALK_OUT are set, and caps its own spend.
+      { runner: 'node', timeoutMs: 2_000_000, wallClockMs: 2_400_000, files: ['tests/skill-workflow/seed-walk.test.mjs'] },
     ],
+  },
+  'live-vue-accept': {
+    description: 'Deterministic Vue compiler and browser Tune/Accept/Reload coverage.',
+    optIn: true,
+    needsPlaywright: true,
+    triggers: [
+      /^crates\/live\/src\/(vue_component\.rs|vue_bridge_helper\.mjs|live_accept\.rs|live_wrap\.rs|accept_css\.rs)$/,
+      /^skill\/scripts\/live-browser/,
+      /^tests\/live-vue-accept\.test\.mjs$/,
+      /^tests\/live-vue-bindings\.test\.mjs$/,
+      /^tests\/live-vue-review\.test\.mjs$/,
+        /^tests\/live-vue-context\.test\.mjs$/,
+      /^tests\/fixtures\/live-vue-accept\//,
+    ],
+    commands: [{ runner: 'node', timeoutMs: 300000, forceExit: true, files: ['tests/live-vue-accept.test.mjs', 'tests/live-vue-bindings.test.mjs', 'tests/live-vue-review.test.mjs', 'tests/live-vue-context.test.mjs'] }],
   },
   'live-svelte-adapter-deepseek': {
     description: 'DeepSeek-backed Svelte adapter browser sweep.',

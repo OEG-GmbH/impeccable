@@ -125,8 +125,7 @@ function buildCodexAgent(agent, body) {
 
 // Leaving `tools` out grants every tool, MCP servers included; an allowlist
 // shuts MCP out (#1328). Only Claude Code documents a `disallowedTools`
-// denylist. Grok reads the same format but documents none, so there a role
-// inherits everything rather than trusting a key Grok may ignore.
+// denylist.
 function buildClaudeAgent(agent, body, config = {}) {
   const frontmatter = {
     name: agent.claudeName || agent.name,
@@ -255,6 +254,7 @@ export function createTransformer(config) {
     writeOpenAIMetadata = false,
     includeVersion = true,
     versionInMetadata = false,
+    skillsDirName = 'skills',
   } = config;
   const placeholderKey = placeholderProvider || provider;
 
@@ -265,7 +265,7 @@ export function createTransformer(config) {
   return function transform(skills, distDir, options = {}) {
     const { skillsVersion = '' } = options;
     const providerDir = path.join(distDir, provider);
-    const skillsDir = path.join(providerDir, `${configDir}/skills`);
+    const skillsDir = path.join(providerDir, `${configDir}/${skillsDirName}`);
 
     cleanDir(providerDir);
     ensureDir(skillsDir);
@@ -331,7 +331,7 @@ export function createTransformer(config) {
       skillBody = stripRuleMarkers(skillBody);
 
       // Replace {{scripts_path}} with provider-aware path to skill's scripts directory
-      const scriptsPath = `${configDir}/skills/${skillName}/scripts`;
+      const scriptsPath = `${configDir}/${skillsDirName}/${skillName}/scripts`;
       skillBody = skillBody.replace(/\{\{scripts_path\}\}/g, scriptsPath);
       if (bodyTransform) skillBody = bodyTransform(skillBody, skill);
 
@@ -432,7 +432,7 @@ export function createTransformer(config) {
     if (config.agentFormat) {
       const agentsDir = path.join(providerDir, `${configDir}/agents`);
       for (const skill of skills) {
-        const scriptsPath = `${configDir}/skills/${skill.name}/scripts`;
+        const scriptsPath = `${configDir}/${skillsDirName}/${skill.name}/scripts`;
         for (const agent of skill.agents || []) {
           // Agents can declare `providers: <list>` to limit which harnesses
           // they emit to. Default (no field) ships everywhere with agentFormat.
@@ -455,13 +455,14 @@ export function createTransformer(config) {
       const manifest = hooksJsonFor(config.emitHooks, { configDir });
       if (manifest) {
         const hooksRel = config.hooksManifestRel || path.join('hooks', 'hooks.json');
-        writeFile(path.join(providerDir, configDir, hooksRel), JSON.stringify(manifest, null, 2) + '\n');
+        writeFile(path.join(providerDir, config.hooksManifestDir || configDir, hooksRel), JSON.stringify(manifest, null, 2) + '\n');
         hooksEmitted = true;
       }
     }
 
     // Emit a provider plugin verbatim from the skill's payloads (Hermes:
-    // skill/hermes-plugin/ -> .hermes/plugins/impeccable-design-hook/). A
+    // skill/hermes-plugin/ -> .hermes/plugins/impeccable-design-hook/; Pi:
+    // skill/pi-extension/ -> .pi/extensions/impeccable-design-hook/). A
     // skill without the payload emits none; tests/hook-build.test.mjs pins
     // that the real source carries it.
     let pluginInfo = '';

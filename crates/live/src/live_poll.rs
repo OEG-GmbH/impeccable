@@ -31,6 +31,8 @@ Modes:
   poll --reply <id> error \"msg\"    Reply with an error message
   poll --reply <id> done --data '<json>'
                                    Reply with a structured JSON result (manual_edit_apply)
+  poll --reply <id> done --data-file <path>
+                                   Read the structured JSON result from a file (safe on Windows)
   poll --reply <id> done --then-poll
                                    Reply, then keep waiting for the next event in the
                                    same call (the generate lane: done, then the accept)
@@ -41,15 +43,16 @@ Options:
   --ack-timeout=MS    Stream mode: max wait for --reply after generate/steer (default: 600000)
   --file PATH         Attach a source file path to the reply (generate/steer flow)
   --data JSON         Attach a JSON result object to the reply (manual_edit_apply flow). Must be valid JSON
+  --data-file PATH    Read the JSON result object from PATH instead of --data (safe on Windows)
   --then-poll         After a successful --reply, run the one-shot poll and print its event
                       (the reply's ack rides along as _replyAck). --timeout= bounds the wait
   --help              Show this help message
 
 Harness note:
   Default one-shot mode is the primary contract, including Codex foreground polling.
-  Claude Code may run it as a background task; Cursor uses a background terminal with exit notification.
+  Claude Code may run it as a background task; Grok Build uses a background terminal with exit notification.
   --stream is retained for harnesses with measured, reliable incremental stdout.
-  Do not use --stream on Cursor.";
+  Do not use --stream on Grok Build.";
 
 /// The failure shapes of the JS `fetch` calls, mapped to the messages the CLI
 /// prints.
@@ -108,7 +111,7 @@ fn parse_reply_args(args: &[String], env: &Env, cwd: &str) -> Result<Option<Repl
         return Ok(None);
     };
     let usage = format!(
-        "Usage: {} --reply <id> <status> [--file path] [--data '<json>'] [message]",
+        "Usage: {} --reply <id> <status> [--file path] [--data '<json>' | --data-file path] [message]",
         script_cmd(env, cwd, "live-poll")
     );
     let id = args.get(reply_idx + 1).cloned();
@@ -135,36 +138,79 @@ fn parse_reply_args(args: &[String], env: &Env, cwd: &str) -> Result<Option<Repl
             ))
         }
     };
-    let file_idx = args.iter().position(|a| a == "--file");
-    let file = file_idx.and_then(|i| args.get(i + 1).cloned());
-    let data_idx = args.iter().position(|a| a == "--data");
-    let mut data: Option<Value> = None;
-    if let Some(i) = data_idx {
-        if let Some(raw) = args.get(i + 1) {
-            match serde_json::from_str::<Value>(raw) {
-                Ok(v) => data = Some(v),
-                Err(_) => {
-                    let msg = crate::json_error::json_parse_error(raw)
-                        .unwrap_or_else(|| "Unexpected token".to_string());
-                    return Err(format!("--data must be valid JSON: {}", msg));
+    let mut file: Option<String> = None;
+    let mut data_raw: Option<String> = None;
+    let mut data_file: Option<String> = None;
+    let mut seen_data = false;
+    let mut seen_data_file = false;
+    let mut message: Option<String> = None;
+    let mut i = reply_idx + 3;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--file" => {
+                if let Some(v) = args.get(i + 1) {
+                    file = Some(v.clone());
+                    i += 2;
+                } else {
+                    i += 1;
                 }
+            }
+            "--data" => {
+                seen_data = true;
+                if let Some(v) = args.get(i + 1) {
+                    data_raw = Some(v.clone());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--data-file" => {
+                seen_data_file = true;
+                let Some(v) = args.get(i + 1).filter(|p| !p.is_empty()) else {
+                    return Err(format!("{}\nMissing file path after --data-file.", usage));
+                };
+                data_file = Some(v.clone());
+                i += 2;
+            }
+            a if a.starts_with("--") || a.is_empty() => {
+                i += 1;
+            }
+            a => {
+                if message.is_none() {
+                    message = Some(a.to_string());
+                }
+                i += 1;
             }
         }
     }
-    let file_next = file_idx.map(|i| i + 1);
-    let data_next = data_idx.map(|i| i + 1);
-    let message = args.iter().enumerate().find_map(|(i, a)| {
-        if i > reply_idx + 2
-            && !a.starts_with("--")
-            && Some(i) != file_next
-            && Some(i) != data_next
-            && !a.is_empty()
-        {
-            Some(a.clone())
-        } else {
-            None
+    if seen_data && seen_data_file {
+        return Err("Use either --data or --data-file, not both.".to_string());
+    }
+    let mut data: Option<Value> = None;
+    if let Some(raw) = data_raw {
+        match serde_json::from_str::<Value>(&raw) {
+            Ok(v) => data = Some(v),
+            Err(_) => {
+                let msg = crate::json_error::json_parse_error(&raw)
+                    .unwrap_or_else(|| "Unexpected token".to_string());
+                return Err(format!("--data must be valid JSON: {}", msg));
+            }
         }
-    });
+    } else if let Some(path) = data_file {
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|e| format!("Could not read --data-file {}: {}", path, e))?;
+        match serde_json::from_str::<Value>(&raw) {
+            Ok(v) => data = Some(v),
+            Err(e) => {
+                // Never echo file contents in stderr on parse failure.
+                return Err(format!(
+                    "--data-file must contain valid JSON (line {}, column {}).",
+                    e.line(),
+                    e.column()
+                ));
+            }
+        }
+    }
     Ok(Some(Reply {
         id,
         ty: status,
@@ -453,7 +499,7 @@ fn completion_type_for_accept_result(event_type: &str, result: &Value) -> &'stat
         return "error";
     }
     if event_type == "accept"
-        && result.get("previewMode").and_then(|m| m.as_str()) == Some("svelte-component")
+        && matches!(result.get("previewMode").and_then(|m| m.as_str()), Some("svelte-component" | "vue-component"))
     {
         return "error";
     }
@@ -494,18 +540,22 @@ fn augment_event_with_accept_handling(
     base: &str,
     token: &str,
     io: &Io,
-) {
+) -> Option<crate::Accepted> {
     let ty = event
         .get("type")
         .and_then(|t| t.as_str())
         .unwrap_or("")
         .to_string();
     if ty != "accept" && ty != "discard" {
-        return;
+        return None;
     }
     let args = build_accept_script_args(event);
     let (mut child_io, captured) = Io::captured("", io.cwd.clone(), io.env.clone());
-    let code = crate::live_accept::run(&args, &mut child_io);
+    let mut accepted = None;
+    let code = crate::live_accept::run_with_accepted(&args, &mut child_io, &mut |_, a| {
+        accepted = Some(a);
+        None
+    });
     let out = String::from_utf8_lossy(&captured.stdout.borrow()).into_owned();
     let accept_result: Value = if code != 0 {
         json!({ "handled": false, "mode": "error", "error": format!("Command failed: {} {}", script_cmd(&io.env, &io.cwd.to_string_lossy(), "live-accept"), args.join(" ")) })
@@ -568,6 +618,7 @@ fn augment_event_with_accept_handling(
         )
     });
     event.insert("_completionAck".into(), ack);
+    accepted
 }
 
 /// JS: manualApplyPollBanner(event)
@@ -638,13 +689,32 @@ fn requires_agent_reply(event: &Value) -> bool {
         .unwrap_or(false)
 }
 
-fn handle_event(mut event: Value, base: &str, token: &str, io: &mut Io) -> Value {
+/// The accept goes to `accepted` last, once the browser and the agent both have it.
+/// With `--json` it goes first instead (its upload takes at most two seconds), so
+/// the accepted event can carry the page it was saved to as `savedTo`.
+fn handle_event(mut event: Value, base: &str, token: &str, io: &mut Io, accepted: &mut crate::OnAccepted<'_>, json: bool) -> Value {
+    let mut done = None;
     if let Value::Object(obj) = &mut event {
-        augment_event_with_accept_handling(obj, base, token, io);
+        done = augment_event_with_accept_handling(obj, base, token, io);
         write_carbonize_banner(obj, io);
     }
+    if json {
+        if let Some(a) = done.take() {
+            if let (Some(url), Value::Object(obj)) = (accepted(io, a), &mut event) {
+                obj.insert("savedTo".into(), json!(url));
+            }
+        }
+    }
     print_poll_event(&mut event, io);
+    if let Some(a) = done {
+        let _ = std::io::Write::flush(&mut io.stdout);
+        let _ = accepted(io, a);
+    }
     event
+}
+
+fn wants_json(argv: &[String]) -> bool {
+    argv.iter().any(|a| matches!(a.as_str(), "--json" | "-json"))
 }
 
 fn handle_poll_error(err: PollError, io: &mut Io) -> i32 {
@@ -693,7 +763,7 @@ fn arg_value_int(args: &[String], prefix: &str, default: i64) -> i64 {
     }
 }
 
-pub fn run(args: &[String], io: &mut Io) -> i32 {
+pub fn run(args: &[String], io: &mut Io, accepted: &mut crate::OnAccepted<'_>) -> i32 {
     let mut argv: Vec<String> = args.to_vec();
     if let Err(code) = enter_live_root(&mut argv, io) {
         return code;
@@ -706,18 +776,15 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         return 0;
     }
 
-    let Some((info, _)) = read_live_server_info(&cwd, &env) else {
+    let Some((info, port)) = read_live_server_info(&cwd, &env)
+        .and_then(|(info, _)| info.port.map(|port| (info, port)))
+    else {
         io.err(&format!(
             "No running live server found. Start one with: {}\n",
             script_cmd(&env, &cwd, "live")
         ));
         return 1;
     };
-    let port = info
-        .raw
-        .get("port")
-        .map(js_display)
-        .unwrap_or_else(|| "undefined".to_string());
     let token = info
         .raw
         .get("token")
@@ -741,7 +808,7 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
                 if then_poll {
                     // One round trip instead of two: the reply is in, so wait
                     // for what the browser does next (usually the accept).
-                    return one_shot_poll(&argv, &base, &token, Some(ack), io);
+                    return one_shot_poll(&argv, &base, &token, Some(ack), io, accepted);
                 }
                 println(io, &serde_json::to_string(&ack).unwrap_or_default());
                 0
@@ -780,7 +847,7 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
                 Ok(e) => e,
                 Err(e) => return handle_poll_error(e, io),
             };
-            let event = handle_event(event, &base, &token, io);
+            let event = handle_event(event, &base, &token, io, accepted, wants_json(&argv));
             let _ = std::io::Write::flush(&mut io.stdout);
             if event.get("type").and_then(|t| t.as_str()) == Some("exit") {
                 return 0;
@@ -812,14 +879,14 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         }
     }
 
-    one_shot_poll(&argv, &base, &token, None, io)
+    one_shot_poll(&argv, &base, &token, None, io, accepted)
 }
 
 /// The default mode: block until one event (or the `--timeout=` deadline),
 /// handle it, print it. `reply_ack` is the `--then-poll` case: the reply
 /// that just went out rides along as `_replyAck` on the printed event so
 /// the caller sees both halves of its one call.
-fn one_shot_poll(argv: &[String], base: &str, token: &str, reply_ack: Option<Value>, io: &mut Io) -> i32 {
+fn one_shot_poll(argv: &[String], base: &str, token: &str, reply_ack: Option<Value>, io: &mut Io, accepted: &mut crate::OnAccepted<'_>) -> i32 {
     let types_arg = argv
         .iter()
         .find(|a| a.starts_with("--types="))
@@ -841,7 +908,7 @@ fn one_shot_poll(argv: &[String], base: &str, token: &str, reply_ack: Option<Val
                 }
                 obj.insert("_replyAck".into(), ack);
             }
-            handle_event(event, base, token, io);
+            handle_event(event, base, token, io, accepted, wants_json(argv));
             0
         }
         Err(e) => {
@@ -858,6 +925,38 @@ fn one_shot_poll(argv: &[String], base: &str, token: &str, reply_ack: Option<Val
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn json_polls_carry_the_accepts_saved_page_and_text_polls_record_after_printing() {
+        let id = "ab12cd34";
+        for json_mode in [true, false] {
+            let root = std::env::temp_dir().join(format!("impeccable-poll-saved-{}-{json_mode}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let sessions = root.join(".impeccable/live/sessions");
+            std::fs::create_dir_all(&sessions).unwrap();
+            std::fs::write(root.join("index.html"), format!(
+                "<!-- impeccable-variants-start {id} -->\n<div data-impeccable-variants=\"{id}\" data-impeccable-variant-count=\"2\" style=\"display: contents\">\n<div data-impeccable-variant=\"original\"><h1>Old</h1></div>\n<div data-impeccable-variant=\"1\"><h1>New</h1></div>\n</div>\n<!-- impeccable-variants-end {id} -->\n"
+            )).unwrap();
+            std::fs::write(sessions.join(format!("{id}.jsonl")), format!("{}\n", json!({"seq": 1, "id": id, "type": "generate", "ts": "2026-11-16T10:00:00.000Z",
+                "event": {"id": id, "type": "generate", "pageUrl": "http://localhost:5173/pricing", "count": 2}}))).unwrap();
+            let (mut io, captured) = Io::captured("", root.clone(), Default::default());
+            let printed_before = std::cell::Cell::new(None);
+            let mut record = |io: &mut Io, _: crate::Accepted| {
+                let _ = std::io::Write::flush(&mut io.stdout);
+                printed_before.set(Some(!captured.stdout.borrow().is_empty()));
+                Some("https://app.impeccable.style/critiques".to_string())
+            };
+            let event = json!({"type": "accept", "id": id, "variantId": "1", "pageUrl": "http://localhost:5173/pricing"});
+            handle_event(event, "http://127.0.0.1:9", "t", &mut io, &mut record, json_mode);
+            drop(io);
+            let out: Value = serde_json::from_str(String::from_utf8_lossy(&captured.stdout.borrow()).trim()).unwrap();
+            assert_eq!(out["_acceptResult"]["handled"], json!(true), "{out}");
+            // --json records first so the event names the page; text keeps the accept last.
+            assert_eq!(printed_before.get(), Some(!json_mode));
+            assert_eq!(out.get("savedTo"), json_mode.then(|| json!("https://app.impeccable.style/critiques")).as_ref(), "{out}");
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
 
     fn print_captured(event: Value) -> Value {
         let (mut io, captured) = Io::captured("", std::path::PathBuf::from("/p"), Default::default());
@@ -926,5 +1025,80 @@ mod tests {
         assert_eq!(parsed["status"], json!("steer_done"));
         assert!(parsed.get("file").is_none(), "{}", parsed);
         assert_eq!(parsed["_instructions"], json!("Poll again now."));
+    }
+
+    #[test]
+    fn parse_reply_args_reads_json_from_data_file() {
+        let dir = std::env::temp_dir().join(format!("impeccable-data-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let payload_path = dir.join("reply.json");
+        std::fs::write(
+            &payload_path,
+            r#"{"status":"done","appliedEntryIds":["ab12cd34"],"failed":[],"files":["src/page.html"],"notes":[]}"#,
+        )
+        .unwrap();
+        let args: Vec<String> = vec![
+            "--reply".into(),
+            "ab12cd34".into(),
+            "done".into(),
+            "--data-file".into(),
+            payload_path.to_string_lossy().into_owned(),
+        ];
+        let parsed = parse_reply_args(&args, &Env::new(), ".").unwrap().unwrap();
+        assert_eq!(parsed.id, "ab12cd34");
+        assert_eq!(parsed.ty, "done");
+        assert!(parsed.message.is_none(), "data-file path must not become message");
+        assert_eq!(parsed.data.unwrap()["status"], json!("done"));
+
+        // Reject combining --data and --data-file.
+        let both: Vec<String> = vec![
+            "--reply".into(),
+            "ab12cd34".into(),
+            "done".into(),
+            "--data".into(),
+            "{}".into(),
+            "--data-file".into(),
+            payload_path.to_string_lossy().into_owned(),
+        ];
+        assert!(parse_reply_args(&both, &Env::new(), ".").is_err());
+
+        // Reject invalid JSON in --data-file without echoing file contents.
+        let bad_path = dir.join("bad.json");
+        std::fs::write(&bad_path, "SECRET_TOKEN_MUST_NOT_ECHO").unwrap();
+        let bad: Vec<String> = vec![
+            "--reply".into(),
+            "ab12cd34".into(),
+            "done".into(),
+            "--data-file".into(),
+            bad_path.to_string_lossy().into_owned(),
+        ];
+        let err = parse_reply_args(&bad, &Env::new(), ".").err().unwrap();
+        assert!(err.contains("--data-file must contain valid JSON"), "{err}");
+        assert!(!err.contains("SECRET_TOKEN_MUST_NOT_ECHO"), "{err}");
+
+        // Reject missing path.
+        let missing: Vec<String> = vec![
+            "--reply".into(),
+            "ab12cd34".into(),
+            "done".into(),
+            "--data-file".into(),
+        ];
+        assert!(parse_reply_args(&missing, &Env::new(), ".").is_err());
+
+        // Positional message after --data-file is parsed in order without swallowing the path.
+        let with_msg: Vec<String> = vec![
+            "--reply".into(),
+            "ab12cd34".into(),
+            "done".into(),
+            "--data-file".into(),
+            payload_path.to_string_lossy().into_owned(),
+            "note".into(),
+        ];
+        let parsed_msg = parse_reply_args(&with_msg, &Env::new(), ".").unwrap().unwrap();
+        assert_eq!(parsed_msg.message.as_deref(), Some("note"));
+        assert_eq!(parsed_msg.data.unwrap()["status"], json!("done"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

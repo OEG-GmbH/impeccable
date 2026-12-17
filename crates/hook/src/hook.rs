@@ -6,8 +6,9 @@ use impeccable_core::findings::Finding;
 use impeccable_core::js;
 use impeccable_detect::file_system::uses_html_engine;
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
+use crate::edit_scope;
 use crate::hook_lib::*;
 use crate::stop_baseline;
 use crate::util::{
@@ -139,7 +140,6 @@ pub fn run_hook(rt: &Runtime, stdin: &str) -> RunResult {
     let project_cwd =
         resolve_cache_cwd(rt, primary_files.first().map(String::as_str), &session_cwd);
     audit.insert("cwd".into(), Value::String(project_cwd.clone()));
-    let target_files = expand_scan_targets(rt, &primary_files, &project_cwd);
     let session_value = session_id_of(&event);
     audit.insert(
         "session".into(),
@@ -149,7 +149,7 @@ pub fn run_hook(rt: &Runtime, stdin: &str) -> RunResult {
         audit.insert("tool".into(), tool.clone());
     }
 
-    if target_files.is_empty() {
+    if primary_files.is_empty() {
         return result(
             &audit,
             vec![
@@ -167,22 +167,108 @@ pub fn run_hook(rt: &Runtime, stdin: &str) -> RunResult {
         config.limits.max_chars = config.limits.max_chars.min(CURSOR_ADDITIONAL_CONTEXT_MAX_CHARS);
     }
     if !config.enabled {
+        let any_nested_enabled = primary_files.iter().any(|f| {
+            let root =
+                impeccable_detect::config::find_config_root(f, &project_cwd, &rt.homedir());
+            root != project_cwd && read_config(&root).enabled
+        });
+        if !any_nested_enabled {
+            return result(
+                &audit,
+                vec![
+                    ("skipped", Value::from("config-disabled")),
+                    ("durationMs", ms_since(started)),
+                ],
+            );
+        }
+    }
+
+    // Fast exit for non-UI files (docs, migrations, configs, backend code, or
+    // plain scripts outside Impeccable projects) BEFORE expanding targets,
+    // resolving platform, creating a hook claim file, or touching any cache (#2003).
+    let mut eligible_primaries: Vec<String> = Vec::with_capacity(primary_files.len());
+    let mut pre_skip = "no-scannable-file";
+    for file_path in &primary_files {
+        if has_path_traversal(file_path) || is_sensitive_path(file_path) {
+            audit.insert("file".into(), Value::String(file_path.clone()));
+            pre_skip = "sensitive";
+            continue;
+        }
+        if is_generated_path(file_path) {
+            audit.insert("file".into(), Value::String(file_path.clone()));
+            pre_skip = "generated";
+            continue;
+        }
+        let file_root =
+            impeccable_detect::config::find_config_root(file_path, &project_cwd, &rt.homedir());
+        let file_cfg = if file_root != project_cwd {
+            Some(read_config(&file_root))
+        } else {
+            None
+        };
+        let active_cfg = file_cfg.as_ref().unwrap_or(&config);
+        let ext = js::to_lower_case(&jsp::extname(file_path));
+        let configured = match_configured_extension(file_path, &active_cfg.extensions);
+        let ext_label = configured
+            .map(|c| c.ext.clone())
+            .unwrap_or_else(|| ext.clone());
+        if !ALLOWED_EXTS.contains(&ext.as_str()) && configured.is_none() {
+            audit.insert("file".into(), Value::String(file_path.clone()));
+            audit.insert("ext".into(), Value::String(ext_label));
+            pre_skip = "extension";
+            continue;
+        }
+        if plain_script_out_of_scope(&ext, configured.is_some(), &file_root, &rt.env) {
+            audit.insert("file".into(), Value::String(file_path.clone()));
+            audit.insert("ext".into(), Value::String(ext_label));
+            pre_skip = "plain-script";
+            continue;
+        }
+        if is_ignored_file(&rt.proc_cwd, file_path, &file_root, &active_cfg.ignore_files) {
+            audit.insert("file".into(), Value::String(file_path.clone()));
+            audit.insert("ext".into(), Value::String(ext_label));
+            pre_skip = "config-ignore-file";
+            continue;
+        }
+        if !exists(file_path) {
+            audit.insert("file".into(), Value::String(file_path.clone()));
+            audit.insert("ext".into(), Value::String(ext_label));
+            pre_skip = "file-missing";
+            continue;
+        }
+        if !is_scan_target_inside_project(rt, file_path, &project_cwd) {
+            audit.insert("file".into(), Value::String(file_path.clone()));
+            audit.insert("ext".into(), Value::String(ext_label));
+            pre_skip = "outside-project";
+            continue;
+        }
+        eligible_primaries.push(file_path.clone());
+    }
+    if eligible_primaries.is_empty() {
         return result(
             &audit,
             vec![
-                ("skipped", Value::from("config-disabled")),
+                ("skipped", Value::from(pre_skip)),
                 ("durationMs", ms_since(started)),
             ],
         );
     }
 
-    let platform = resolve_project_platform(rt, &project_cwd);
-    if is_native_platform(platform.as_deref()) {
+    // Native source in a native project is left alone; its web code is
+    // scanned with the stylesheets it pulls in, as a web project's is (#1644).
+    let project = resolve_project_platform(rt, &project_cwd);
+    let target_files = if project.is_native() {
+        let kept: Vec<String> = eligible_primaries.iter().filter(|file| !project.skips(file)).cloned().collect();
+        if kept.is_empty() { Vec::new() } else { expand_scan_targets(rt, &kept, &project_cwd) }
+    } else {
+        expand_scan_targets(rt, &eligible_primaries, &project_cwd)
+    };
+    if target_files.is_empty() {
         return result(
             &audit,
             vec![
                 ("skipped", Value::from("native-platform")),
-                ("platform", Value::String(platform.unwrap_or_default())),
+                ("platform", Value::String(project.platform.unwrap_or_default())),
                 ("durationMs", ms_since(started)),
             ],
         );
@@ -190,7 +276,7 @@ pub fn run_hook(rt: &Runtime, stdin: &str) -> RunResult {
 
     // Several Impeccable hooks can fire for one edit (home and project
     // manifests, a plugin and a project hook): only the first scans.
-    if crate::hook_claim::claim_event(rt, &raw_event, &project_cwd, &primary_files) == crate::hook_claim::Claim::Duplicate {
+    if crate::hook_claim::claim_event(rt, &raw_event, &project_cwd, &eligible_primaries) == crate::hook_claim::Claim::Duplicate {
         return result(
             &audit,
             vec![
@@ -202,18 +288,25 @@ pub fn run_hook(rt: &Runtime, stdin: &str) -> RunResult {
 
     let mut cache = read_cache(&project_cwd);
     let session_id = session_key(&session_value);
-    let mut scans = HashMap::new();
-    let tiered = per_edit_tiering_active(&config, harness);
-
-    struct Pending {
-        file_path: String,
-        known: Vec<String>,
+    let mut session_state = if session_value.is_some() {
+        crate::hook_sessions::load_session_state(rt, &session_id, &[&project_cwd])
+    } else {
+        crate::hook_sessions::SessionState::default()
+    };
+    let mut session_delta = crate::hook_sessions::SessionState::default();
+    let mut already_reported: Vec<String> = session_state.reported_for(&project_cwd).to_vec();
+    for k in reported_findings(&cache, &session_id) {
+        if !already_reported.contains(&k) {
+            already_reported.push(k);
+        }
     }
-    let mut pending_winner: Option<Pending> = None;
+    let mut scans = HashMap::new();
+    let mut file_configs: HashMap<String, HookConfig> = HashMap::new();
+
     let mut clean_winner: Option<String> = None;
+    let mut already_reported_hit = false;
     let mut fresh_groups: Vec<Group> = Vec::new();
     let mut suppression_winner: Option<String> = None;
-    let mut clean_ack_deduped = false;
     let mut skipped_bytes: u64 = 0;
     let quiet_mode = truthy(rt.env("IMPECCABLE_HOOK_QUIET")) || config.quiet;
     let mut detector_threw_any = false;
@@ -222,8 +315,29 @@ pub fn run_hook(rt: &Runtime, stdin: &str) -> RunResult {
     let mut suppressed_hit = false;
     let mut cache_dirty = false;
     let mut deferred_total: usize = 0;
+    let mut has_nonempty_baseline = false;
+    let mut has_unbaselined_deferred = false;
+    let mut unchanged_co_scanned: HashSet<String> = HashSet::new();
+    let mut newly_imported_sheets: HashSet<String> = HashSet::new();
+    // If a single multi-file event (e.g. apply_patch) modifies both an HTML
+    // page and a stylesheet, scanning pre-edit HTML against the post-edit
+    // stylesheet on disk could misclassify newly introduced cross-file findings
+    // (such as low-contrast) as pre-existing. Fail open for HTML in that case.
+    let event_edits_stylesheet = primary_files.iter().any(|p| {
+        matches!(
+            js::to_lower_case(&jsp::extname(p)).as_str(),
+            ".css" | ".scss" | ".sass" | ".less"
+        )
+    });
 
     for file_path in &target_files {
+        let is_primary = primary_files.contains(file_path);
+        if !is_primary
+            && unchanged_co_scanned.contains(file_path)
+            && !newly_imported_sheets.contains(file_path)
+        {
+            continue;
+        }
         audit.insert("file".into(), Value::String(file_path.clone()));
 
         if has_path_traversal(file_path) || is_sensitive_path(file_path) {
@@ -234,8 +348,30 @@ pub fn run_hook(rt: &Runtime, stdin: &str) -> RunResult {
             last_skip = "generated";
             continue;
         }
+        let file_cfg_root =
+            impeccable_detect::config::find_config_root(file_path, &project_cwd, &rt.homedir());
+        let file_config = if file_cfg_root == project_cwd {
+            config.clone()
+        } else {
+            file_configs
+                .entry(file_cfg_root.clone())
+                .or_insert_with(|| {
+                    let mut c = read_config(&file_cfg_root);
+                    if harness == "cursor" {
+                        c.limits.max_chars =
+                            c.limits.max_chars.min(CURSOR_ADDITIONAL_CONTEXT_MAX_CHARS);
+                    }
+                    c
+                })
+                .clone()
+        };
+        if !file_config.enabled {
+            last_skip = "config-disabled";
+            continue;
+        }
+        let tiered = per_edit_tiering_active(&file_config, harness);
         let ext = js::to_lower_case(&jsp::extname(file_path));
-        let configured = match_configured_extension(file_path, &config.extensions);
+        let configured = match_configured_extension(file_path, &file_config.extensions);
         audit.insert(
             "ext".into(),
             Value::String(
@@ -248,11 +384,11 @@ pub fn run_hook(rt: &Runtime, stdin: &str) -> RunResult {
             last_skip = "extension";
             continue;
         }
-        if plain_script_out_of_scope(&ext, configured.is_some(), &project_cwd) {
+        if plain_script_out_of_scope(&ext, configured.is_some(), &file_cfg_root, &rt.env) {
             last_skip = "plain-script";
             continue;
         }
-        if is_ignored_file(&rt.proc_cwd, file_path, &project_cwd, &config.ignore_files) {
+        if is_ignored_file(&rt.proc_cwd, file_path, &file_cfg_root, &file_config.ignore_files) {
             last_skip = "config-ignore-file";
             continue;
         }
@@ -264,46 +400,12 @@ pub fn run_hook(rt: &Runtime, stdin: &str) -> RunResult {
             last_skip = "outside-project";
             continue;
         }
-        let max_file_bytes = config.limits.max_file_bytes;
+        let max_file_bytes = file_config.limits.max_file_bytes;
         if max_file_bytes > 0.0 {
             let size = std::fs::metadata(file_path).map(|m| m.len()).unwrap_or(0);
             if size as f64 > max_file_bytes {
                 skipped_bytes = size;
                 last_skip = "too-large";
-                continue;
-            }
-        }
-
-        // A live variant session owns a file carrying preview markers: stand
-        // down before the per-session edit cap can turn the variants wrap
-        // into a suppression notice.
-        if primary_files.contains(file_path) {
-            if let Ok(bytes) = std::fs::read(file_path) {
-                if crate::hook_lib::has_live_preview_markers(&String::from_utf8_lossy(&bytes)) {
-                    if live_preview_edit.is_none() {
-                        live_preview_edit = Some(file_path.clone());
-                    }
-                    last_skip = "live-preview";
-                    continue;
-                }
-            }
-        }
-        let use_html_engine = uses_html_engine(file_path, &config.extensions);
-        if primary_files.contains(file_path) {
-            if harness == "claude" {
-                stop_baseline::capture(rt, &event, &mut cache, &session_id, file_path, use_html_engine);
-            }
-            let edit_count = bump_edit_count(&mut cache, &session_id, file_path);
-            cache_dirty = true;
-            audit.insert("editCount".into(), Value::from(edit_count as u64));
-            if edit_count > EDIT_COUNT_THRESHOLD as f64 {
-                stop_baseline::invalidate(&mut cache, &session_id, file_path);
-                let just_crossed = edit_count == (EDIT_COUNT_THRESHOLD + 1) as f64;
-                if just_crossed && suppression_winner.is_none() {
-                    suppression_winner = Some(file_path.clone());
-                }
-                last_skip = "suppressed";
-                suppressed_hit = true;
                 continue;
             }
         }
@@ -334,12 +436,69 @@ pub fn run_hook(rt: &Runtime, stdin: &str) -> RunResult {
             last_skip = "live-preview";
             continue;
         }
+        let use_html_engine = uses_html_engine(file_path, &file_config.extensions);
         let scan = scans.entry(file_path.clone()).or_insert_with(|| {
-            design_system_options_for_file(rt, &config, &project_cwd, file_path)
+            design_system_options_for_file_content(
+                rt,
+                &file_config,
+                &file_cfg_root,
+                file_path,
+                Some(&content),
+            )
         });
+        let is_first_entry =
+            is_primary && !stop_baseline::has_file_entry(&cache, &session_id, file_path);
+        let scope = if is_primary && !(use_html_engine && event_edits_stylesheet) {
+            let s = edit_scope::extract(rt, &event, harness, file_path, &content);
+            if let Some(orig) = s.original.as_deref().filter(|o| !o.is_empty()) {
+                let old_imports: HashSet<String> =
+                    parse_static_style_imports(rt, orig, file_path, &project_cwd)
+                        .into_iter()
+                        .collect();
+                let new_imports =
+                    parse_static_style_imports(rt, &content, file_path, &project_cwd);
+                for sheet in &new_imports {
+                    if old_imports.contains(sheet) {
+                        unchanged_co_scanned.insert(sheet.clone());
+                    } else {
+                        newly_imported_sheets.insert(sheet.clone());
+                    }
+                }
+                for sheet in co_located_stylesheets(file_path) {
+                    if !newly_imported_sheets.contains(&sheet) {
+                        unchanged_co_scanned.insert(sheet);
+                    }
+                }
+            }
+            s
+        } else {
+            edit_scope::EditScope::default()
+        };
+        if is_primary {
+            if session_state.record_edited_file(&project_cwd, file_path) {
+                session_delta.record_edited_file(&project_cwd, file_path);
+            }
+            let edit_count = bump_edit_count(&mut cache, &session_id, file_path);
+            cache_dirty = true;
+            audit.insert("editCount".into(), Value::from(edit_count as u64));
+            if edit_count > EDIT_COUNT_THRESHOLD as f64 {
+                stop_baseline::invalidate(&mut cache, &session_id, file_path);
+                let just_crossed = edit_count == (EDIT_COUNT_THRESHOLD + 1) as f64;
+                if just_crossed && suppression_winner.is_none() {
+                    suppression_winner = Some(file_path.clone());
+                }
+                last_skip = "suppressed";
+                suppressed_hit = true;
+                continue;
+            }
+        } else {
+            mark_co_scanned(&mut cache, &session_id, file_path);
+            cache_dirty = true;
+        }
+
         let mut detector_threw = false;
         let findings: Vec<Finding> = if use_html_engine {
-            match detector_detect_html(rt, file_path, scan) {
+            match detector_detect_html_source(rt, &content, file_path, scan) {
                 Ok(f) => f,
                 Err(_) => {
                     detector_threw = true;
@@ -349,23 +508,83 @@ pub fn run_hook(rt: &Runtime, stdin: &str) -> RunResult {
         } else {
             detector_detect_text(&content, file_path, scan)
         };
-        if !detector_threw && !use_html_engine {
+        if is_primary && !detector_threw {
+            if is_first_entry {
+                stop_baseline::capture_from_scope(
+                    rt,
+                    &mut cache,
+                    &session_id,
+                    file_path,
+                    use_html_engine,
+                    scan,
+                    &scope,
+                    &findings,
+                );
+            }
             stop_baseline::reconcile(&mut cache, &session_id, file_path, &findings);
+            if stop_baseline::has_nonempty_baseline(&cache, &session_id, file_path) {
+                has_nonempty_baseline = true;
+            }
         }
         let raw_count = findings.len();
-        let filtered = filter_findings(findings, &config);
-        let (immediate, deferred) = if tiered {
-            split_findings_by_tier(filtered)
+        let filtered = filter_findings(findings, &file_config);
+        let has_baseline_now =
+            is_primary && !detector_threw && stop_baseline::has_baseline(&cache, &session_id, file_path);
+        if tiered && is_primary && !detector_threw && !has_baseline_now {
+            let (_, raw_deferred) = split_findings_by_tier(filtered.clone());
+            if !raw_deferred.is_empty() {
+                has_unbaselined_deferred = true;
+            }
+        }
+        let scoped = if is_primary && !detector_threw {
+            if has_baseline_now {
+                stop_baseline::classify_with_ranges(
+                    &cache,
+                    &session_id,
+                    file_path,
+                    filtered,
+                    &scope.changed_lines,
+                )
+                .findings
+            } else if let Some(orig) = scope.original.as_deref() {
+                if orig.is_empty() || filtered.is_empty() {
+                    filtered
+                } else if let Some(before) =
+                    stop_baseline::scan_text_or_html(rt, orig, file_path, use_html_engine, scan)
+                {
+                    let mut prev_counts = stop_baseline::counts_map(&before);
+                    stop_baseline::classify_counts(&mut prev_counts, filtered, &scope.changed_lines)
+                        .findings
+                } else {
+                    filtered
+                }
+            } else if !scope.changed_lines.is_empty() {
+                filtered
+                    .into_iter()
+                    .filter(|f| scope.line_overlaps(f.line))
+                    .collect()
+            } else {
+                filtered
+            }
         } else {
-            (filtered, vec![])
+            filtered
+        };
+        let (immediate, deferred) = if tiered {
+            split_findings_by_tier(scoped)
+        } else {
+            (scoped, vec![])
         };
         if !deferred.is_empty() {
             touch_file(&mut cache, &session_id, file_path);
+            if !is_primary {
+                mark_co_scanned(&mut cache, &session_id, file_path);
+            }
             cache_dirty = true;
             deferred_total += deferred.len();
         }
         let immediate_keys = finding_cache_keys(&immediate);
-        let fresh = dedupe_against_cache(&immediate, &immediate_keys, &mut cache, &session_id, file_path);
+        let fresh_pairs = filter_unreported_findings(rt, &project_cwd, file_path, &immediate, &already_reported);
+        let fresh: Vec<Finding> = fresh_pairs.iter().map(|(f, _)| f.clone()).collect();
         audit.insert("findings".into(), Value::from(raw_count));
         audit.insert("freshFindings".into(), Value::from(fresh.len()));
         if deferred_total > 0 {
@@ -375,15 +594,15 @@ pub fn run_hook(rt: &Runtime, stdin: &str) -> RunResult {
             detector_threw_any = true;
             continue;
         }
-        // JS: Grok ignores PostToolUse stdout, so Stop is the user-visible
-        // pass. Remembering here would dedupe those findings out of Stop.
-        // Touch the file so Stop has it, and leave the finding list empty
-        // (#646).
-        if harness == "grok" {
+        // Antigravity ignores PostToolUse stdout, so Stop is the
+        // user-visible pass. Remembering here would dedupe those findings out
+        // of Stop. Touch the file so Stop has it, and leave reported empty.
+        if harness == "antigravity" {
             touch_file(&mut cache, &session_id, file_path);
+            if !is_primary {
+                mark_co_scanned(&mut cache, &session_id, file_path);
+            }
         } else {
-            // Deferred findings a Stop pass already reported stay remembered;
-            // the rest of the old list is dropped (see the Stop pass).
             let known = known_findings(ensure_file(&mut cache, &session_id, file_path));
             let mut keys = immediate_keys;
             keys.extend(finding_cache_keys(&deferred).into_iter().filter(|k| known.contains(k)));
@@ -398,24 +617,10 @@ pub fn run_hook(rt: &Runtime, stdin: &str) -> RunResult {
             });
             continue;
         }
-        if !immediate.is_empty() && pending_winner.is_none() {
-            pending_winner = Some(Pending {
-                file_path: file_path.clone(),
-                known: immediate.iter().map(pending_label).collect(),
-            });
-        } else if immediate.is_empty() && clean_winner.is_none() {
-            if quiet_mode || !should_emit_ack_for_file(file_path, &config) {
-                clean_winner = Some(file_path.clone());
-            } else if truthy_value(
-                ensure_file(&mut cache, &session_id, file_path).get("cleanAcked"),
-            ) {
-                clean_ack_deduped = true;
-            } else {
-                ensure_file(&mut cache, &session_id, file_path)
-                    .insert("cleanAcked".into(), Value::Bool(true));
-                clean_winner = Some(file_path.clone());
-                clean_ack_deduped = false;
-            }
+        if !immediate.is_empty() {
+            already_reported_hit = true;
+        } else if clean_winner.is_none() {
+            clean_winner = Some(file_path.clone());
         }
     }
     if let Some(file) = live_preview_edit {
@@ -430,11 +635,11 @@ pub fn run_hook(rt: &Runtime, stdin: &str) -> RunResult {
         );
     }
 
-    if !fresh_groups.is_empty() {
+    if !fresh_groups.is_empty() && harness != "antigravity" {
         let scan = &scans[&fresh_groups[0].file_path];
-        let short = footer_mode_short(&mut cache, &session_id);
-        let reserve = design_note_reserve(rt, scan, &mut cache, &session_id);
-        let rendered = render_grouped_template(
+        let short = claim_footer_mode_short(rt, &mut cache, &mut session_state, &session_id);
+        let reserve = design_note_reserve(rt, scan, &mut cache, &session_state, &session_id);
+        let rendered = render_grouped_template_with_shown(
             rt,
             &fresh_groups,
             &config,
@@ -444,11 +649,47 @@ pub fn run_hook(rt: &Runtime, stdin: &str) -> RunResult {
                 reserve_chars: reserve,
             },
         );
-        let text =
-            append_design_system_note_once(rt, &rendered, scan, &mut cache, &session_id, &config);
-        commit_footer_shown(rt, &mut cache, &session_id, &text);
+        let note_before = session_state.design_note_shown;
+        let footer_before = session_state.footer_shown;
+        let text = append_design_system_note_once(
+            rt,
+            &rendered.text,
+            scan,
+            &mut cache,
+            &mut session_state,
+            &session_id,
+            &config,
+        );
+        commit_footer_shown(rt, &mut cache, &mut session_state, &session_id, &text);
+        if !note_before && session_state.design_note_shown {
+            session_delta.design_note_shown = true;
+        }
+        if !footer_before && session_state.footer_shown {
+            session_delta.footer_shown = true;
+        }
+        let mut shown_keys: Vec<String> = Vec::new();
+        for &(gi, fi) in &rendered.shown {
+            let k = reported_finding_key(
+                rt,
+                &project_cwd,
+                &fresh_groups[gi].file_path,
+                &fresh_groups[gi].findings[fi],
+            );
+            if !shown_keys.contains(&k) {
+                shown_keys.push(k);
+            }
+        }
+        if !shown_keys.is_empty() {
+            record_reported_findings(&mut cache, &session_id, &shown_keys);
+            for k in &shown_keys {
+                session_delta.record_reported(&project_cwd, k);
+            }
+        }
         if persist_cache(rt, &project_cwd, &cache) {
             record_session_root(rt, harness, &session_value, &project_cwd);
+        }
+        if session_value.is_some() && !session_delta.is_empty() {
+            crate::hook_sessions::save_session_state(rt, &session_id, &session_delta);
         }
         let all: usize = fresh_groups.iter().map(|g| g.findings.len()).sum();
         return RunResult {
@@ -467,60 +708,34 @@ pub fn run_hook(rt: &Runtime, stdin: &str) -> RunResult {
         };
     }
 
-    enum Ack {
-        Pending(String),
-        Clean(String),
-    }
-    let mut ack: Option<Ack> = None;
-    if !quiet_mode {
-        if let Some(p) = pending_winner
-            .as_ref()
-            .filter(|p| should_emit_ack_for_file(&p.file_path, &config))
-        {
-            let base = render_pending_ack(rt, &p.file_path, &p.known, &project_cwd);
-            let scan = &scans[&p.file_path];
-            ack = Some(Ack::Pending(append_design_system_note_once(
-                rt,
-                &base,
-                scan,
-                &mut cache,
-                &session_id,
-                &config,
-            )));
-        } else if suppression_winner.is_none() && !clean_ack_deduped {
-            if let Some(c) = clean_winner
-                .as_ref()
-                .filter(|c| should_emit_ack_for_file(c, &config))
-            {
-                let base = render_clean_ack(rt, c, &project_cwd);
-                let scan = &scans[c];
-                ack = Some(Ack::Clean(append_design_system_note_once(
-                    rt,
-                    &base,
-                    scan,
-                    &mut cache,
-                    &session_id,
-                    &config,
-                )));
-            }
-        }
-    }
-
-    // JS: an already-present `.impeccable/` dir marks a project that opted
-    // in (issues #344, #305). An existing cache file also counts as opted
-    // in: under IMPECCABLE_CACHE_ROOT (issue #422) state lives outside the
-    // project, so the project dir alone can't carry the marker — without
-    // this, clean-edit editCount bumps would stop persisting the moment
-    // state relocates. Under stock paths the cache sits inside
-    // `.impeccable/`, so the extra check changes nothing there.
     let wants_persist = deferred_total > 0
+        || has_nonempty_baseline
+        || has_unbaselined_deferred
+        || (harness == "antigravity" && !fresh_groups.is_empty())
         || (cache_dirty
             && (exists(&jsp::join(&[&project_cwd, ".impeccable"])) || exists(&get_cache_path(&project_cwd))));
     if wants_persist && persist_cache(rt, &project_cwd, &cache) {
         record_session_root(rt, harness, &session_value, &project_cwd);
     }
+    if session_value.is_some() && !session_delta.is_empty() {
+        crate::hook_sessions::save_session_state(rt, &session_id, &session_delta);
+        record_session_root(rt, harness, &session_value, &project_cwd);
+    }
 
-    if detector_threw_any && pending_winner.is_none() && clean_winner.is_none() {
+    if harness == "antigravity" {
+        return RunResult {
+            stdout: "{}".to_string(),
+            audit: with(
+                &audit,
+                vec![
+                    ("emitted", Value::Bool(false)),
+                    ("durationMs", ms_since(started)),
+                ],
+            ),
+        };
+    }
+
+    if detector_threw_any && !already_reported_hit && clean_winner.is_none() {
         return result(
             &audit,
             vec![
@@ -540,23 +755,6 @@ pub fn run_hook(rt: &Runtime, stdin: &str) -> RunResult {
             ],
         );
     }
-    if let Some(Ack::Pending(text)) = &ack {
-        let p = pending_winner.as_ref().unwrap();
-        return RunResult {
-            stdout: payload(text, "PostToolUse", harness),
-            audit: with(
-                &audit,
-                vec![
-                    ("file", Value::String(p.file_path.clone())),
-                    ("emitted", Value::Bool(true)),
-                    ("kind", Value::from("pending")),
-                    ("pending", Value::from(p.known.len())),
-                    ("chars", Value::from(utf16_len(text))),
-                    ("durationMs", ms_since(started)),
-                ],
-            ),
-        };
-    }
     if let Some(sw) = &suppression_winner {
         let text = suppression_notice(rt, &relativize(rt, sw, &project_cwd));
         return RunResult {
@@ -572,38 +770,23 @@ pub fn run_hook(rt: &Runtime, stdin: &str) -> RunResult {
             ),
         };
     }
-    if let Some(Ack::Clean(text)) = &ack {
-        let c = clean_winner.as_ref().unwrap();
-        return RunResult {
-            stdout: payload(text, "PostToolUse", harness),
-            audit: with(
-                &audit,
-                vec![
-                    ("file", Value::String(c.clone())),
-                    ("emitted", Value::Bool(true)),
-                    ("kind", Value::from("clean")),
-                    ("chars", Value::from(utf16_len(text))),
-                    ("durationMs", ms_since(started)),
-                ],
-            ),
-        };
-    }
-    if pending_winner.is_some() || clean_winner.is_some() {
+    if already_reported_hit {
         return result(
             &audit,
             vec![
                 ("emitted", Value::Bool(false)),
-                ("skipped", Value::from("non-ui-ack")),
+                ("skipped", Value::from("already-reported")),
                 ("durationMs", ms_since(started)),
             ],
         );
     }
-    if clean_ack_deduped {
+    if let Some(c) = &clean_winner {
         return result(
             &audit,
             vec![
+                ("file", Value::String(c.clone())),
                 ("emitted", Value::Bool(false)),
-                ("skipped", Value::from("clean-ack-deduped")),
+                ("kind", Value::from("clean")),
                 ("durationMs", ms_since(started)),
             ],
         );
@@ -682,17 +865,14 @@ pub fn run_stop_hook(rt: &Runtime, stdin: &str) -> RunResult {
     }
     let event = normalize_hook_event(rt, &event, &rt.proc_cwd, harness);
     // Stop-hook re-entry guard (#400): Claude Code and Codex send
-    // `stop_hook_active`; Grok sends `stopHookActive`, copied onto the
-    // snake_case field by the normalizer. Cursor and GitHub Copilot omit
-    // the field, so the strict `=== true` is a no-op for them.
+    // `stop_hook_active`. Cursor and GitHub Copilot omit the field, so the
+    // strict `=== true` is a no-op for them.
     let stop_hook_active = event.get("stop_hook_active") == Some(&Value::Bool(true));
-    // JS: Grok fires Stop twice: `end_turn` (the gate that can inject
-    // additionalContext) then an observe-only `shutdown`. A second deep
-    // pass would re-emit the same findings. Claude omits `reason`; only
-    // skip when Grok named a reason that is not end_turn (#646).
-    if harness == "grok" {
-        if let Some(Value::String(reason)) = event.get("reason") {
-            if reason != "end_turn" {
+    if harness == "antigravity" {
+        // The binary spells the reason `NO_TOOL_CALL`; the published docs
+        // show `model_stop` for the same natural end of a turn.
+        if let Some(Value::String(reason)) = event.get("terminationReason") {
+            if !reason.eq_ignore_ascii_case("NO_TOOL_CALL") && !reason.eq_ignore_ascii_case("model_stop") {
                 return result(
                     &audit,
                     vec![
@@ -718,35 +898,21 @@ pub fn run_stop_hook(rt: &Runtime, stdin: &str) -> RunResult {
     );
 
     let config = read_config(&session_cwd);
-    if !config.enabled {
-        return result(
-            &audit,
-            vec![
-                ("skipped", Value::from("config-disabled")),
-                ("durationMs", ms_since(started)),
-            ],
-        );
-    }
-    // Native projects skip the whole Stop pass, the build-completion reminder
-    // included. Resolving the platform reads PRODUCT.md, so it is paid only
-    // when there is a build state to remind about or touched files to scan.
-    let mut platform_memo: Option<Option<String>> = None;
-    let native_skip = |audit: &Map<String, Value>, cwd: &str, platform_memo: &mut Option<Option<String>>| -> Option<RunResult> {
-        let platform = platform_memo.get_or_insert_with(|| resolve_project_platform(rt, cwd)).clone();
-        is_native_platform(platform.as_deref()).then(|| result(
-            audit,
-            vec![
-                ("skipped", Value::from("native-platform")),
-                ("platform", Value::String(platform.unwrap_or_default())),
-                ("durationMs", ms_since(started)),
-            ],
-        ))
+    // Native projects skip the build-completion reminder. Resolving the
+    // platform reads PRODUCT.md, so it is paid only when a build state exists.
+    let has_build_state = std::path::Path::new(&session_cwd).join(".impeccable/build/state.json").is_file();
+    let native_build = has_build_state && resolve_project_platform(rt, &session_cwd).is_native();
+    let session_has_cache = exists(&get_cache_path(&session_cwd));
+    let mut cache = if has_build_state || session_has_cache {
+        read_cache(&session_cwd)
+    } else {
+        Cache::default()
     };
-    if std::path::Path::new(&session_cwd).join(".impeccable/build/state.json").is_file() {
-        if let Some(skip) = native_skip(&audit, &session_cwd, &mut platform_memo) { return skip; }
-    }
-    let mut cache = read_cache(&session_cwd);
-    if matches!(harness, "claude" | "codex" | "gemini" | "hermes") {
+    if config.enabled
+        && !native_build
+        && (has_build_state || (stop_hook_active && session_has_cache))
+        && matches!(harness, "claude" | "codex" | "gemini" | "hermes" | "pi")
+    {
         if let Some(message) = crate::build_completion::reminder(rt, &session_cwd, &session_id, stop_hook_active, &mut cache) {
             return RunResult {
                 stdout: payload(&message, "Stop", harness),
@@ -761,23 +927,10 @@ pub fn run_stop_hook(rt: &Runtime, stdin: &str) -> RunResult {
         return result(&audit, vec![("skipped", Value::from("no-build-continuation")), ("durationMs", ms_since(started))]);
     }
     // The roots to scan: the nearest one from the session cwd up whose cache
-    // this session touched (#1088), then every root the per-edit pass
-    // recorded for this session (#1101), which finds projects below a session
-    // cwd that sits above them. Without a recorded root this is the walk up
-    // alone, as before.
-    // Shell writes never reach the per-edit pass, so Stop also scans UI files
-    // modified since the session started, when the event says when that was.
-    let session_start = crate::stop_discovery::session_start_ms(&event);
-    let home = rt.resolve(&[&rt.homedir()]);
-    let mut first_root = resolve_stop_cwd(rt, &session_cwd, &session_id);
-    // A session started inside a project (`src/`) keys to that project, as the
-    // per-edit pass does, so discovery neither writes a cache into the
-    // subfolder nor walks it outside the project's skip rules.
-    if session_start.is_some() && !looks_like_project_root(&first_root) {
-        if let Some(project) = crate::stop_discovery::owning_project(&first_root, &home) {
-            first_root = project;
-        }
-    }
+    // this session edited (#1088), then every root the per-edit pass recorded
+    // for this session (#1101). Stop reports ONLY files THIS session edited —
+    // never filesystem-discovered files from other sessions or git checkouts.
+    let first_root = resolve_stop_cwd(rt, &session_cwd, &session_id);
     let mut roots = vec![first_root];
     if named_session {
         for root in crate::hook_sessions::recorded_roots(rt, &session_id) {
@@ -786,6 +939,12 @@ pub fn run_stop_hook(rt: &Runtime, stdin: &str) -> RunResult {
             }
         }
     }
+    let mut session_state = if named_session {
+        crate::hook_sessions::load_session_state(rt, &session_id, &roots)
+    } else {
+        crate::hook_sessions::SessionState::default()
+    };
+    let mut session_delta = crate::hook_sessions::SessionState::default();
 
     // Each root is scanned under its own config and cache, as the per-edit
     // pass did. The session cwd's cache keeps the build marker.
@@ -795,15 +954,14 @@ pub fn run_stop_hook(rt: &Runtime, stdin: &str) -> RunResult {
         cache: Cache,
         groups: Vec<Group>,
         scans: HashMap<String, HookScanOptions>,
+        newly_reported: Vec<String>,
         dirty: bool,
     }
     let mut passes: Vec<RootPass> = Vec::new();
     let mut first_skip: Option<RunResult> = None;
     let mut scanned = 0usize;
-    let mut discovered_scanned = 0usize;
     let mut pre_existing = 0usize;
     let mut new_findings = 0usize;
-    let mut unknown = 0usize;
     for root in &roots {
         let mut root_audit = audit.clone();
         if *root != session_cwd {
@@ -811,64 +969,100 @@ pub fn run_stop_hook(rt: &Runtime, stdin: &str) -> RunResult {
         }
         let at_session_cwd = *root == session_cwd;
         let root_config = if at_session_cwd { config.clone() } else { read_config(root) };
-        if !root_config.enabled {
+        let mut root_cache = if at_session_cwd { cache.clone() } else { read_cache(root) };
+        let mut already_reported: Vec<String> = session_state.reported_for(root).to_vec();
+        for k in reported_findings(&root_cache, &session_id) {
+            if !already_reported.contains(&k) {
+                already_reported.push(k);
+            }
+        }
+        let mut touched = edited_files(&root_cache, &session_id);
+        for f in session_state.edited_files_for(root) {
+            if !touched.contains(f) {
+                touched.push(f.clone());
+            }
+        }
+        if touched.is_empty() {
+            let skip_reason = if !root_config.enabled {
+                "config-disabled"
+            } else {
+                "no-touched-files"
+            };
+            first_skip.get_or_insert_with(|| result(
+                &root_audit,
+                vec![("skipped", Value::from(skip_reason)), ("durationMs", ms_since(started))],
+            ));
+            continue;
+        }
+        // A plugin hook next to a project hook fires this pass twice at once:
+        // only the first copy scans, as PostToolUse does.
+        let mut stop_file_configs: HashMap<String, HookConfig> = HashMap::new();
+        let mut resolve_stop_file_cfg = |file_path: &str| -> (String, HookConfig) {
+            let cfg_root =
+                impeccable_detect::config::find_config_root(file_path, root, &rt.homedir());
+            let cfg = if cfg_root == *root {
+                root_config.clone()
+            } else {
+                stop_file_configs
+                    .entry(cfg_root.clone())
+                    .or_insert_with(|| read_config(&cfg_root))
+                    .clone()
+            };
+            (cfg_root, cfg)
+        };
+        let file_enabled_for_stop = |cfg_root: &str, file_cfg: &HookConfig| -> bool {
+            if !file_cfg.enabled {
+                return false;
+            }
+            if config.enabled {
+                return true;
+            }
+            let rel = jsp::to_posix(&rt.relative(&session_cwd, cfg_root));
+            !rel.is_empty() && rel != "." && rel != ".." && !rel.starts_with("../") && !jsp::is_absolute(&rel)
+        };
+        if !touched.iter().any(|f| {
+            let (cfg_root, file_cfg) = resolve_stop_file_cfg(f);
+            file_enabled_for_stop(&cfg_root, &file_cfg)
+        }) {
             first_skip.get_or_insert_with(|| result(
                 &root_audit,
                 vec![("skipped", Value::from("config-disabled")), ("durationMs", ms_since(started))],
             ));
             continue;
         }
-        let mut root_cache = if at_session_cwd { cache.clone() } else { read_cache(root) };
-        // Discovery walks a root only when it is a project (a session started
-        // inside one was keyed to it above), so a session cwd above several
-        // projects never scans them under its settings; each recorded project
-        // root walks itself. Discovered files keep their own budget and never
-        // push out files the per-edit pass recorded.
-        let cached = touched_files(&root_cache, &session_id);
-        let discovered: Vec<String> = match session_start {
-            Some(since) if looks_like_project_root(root) => crate::stop_discovery::changed_since(
-                root,
-                &home,
-                since,
-                &root_config.extensions,
-                root_config.limits.max_file_bytes,
-            )
-            .into_iter()
-            .filter(|file| !cached.contains(file))
-            .collect(),
-            _ => Vec::new(),
-        };
-        if !discovered.is_empty() {
-            let total = audit.get("discovered").and_then(Value::as_u64).unwrap_or(0) + discovered.len() as u64;
-            audit.insert("discovered".into(), Value::from(total));
-            root_audit.insert("discovered".into(), Value::from(discovered.len()));
-        }
-        let touched: Vec<(String, bool)> = cached
-            .into_iter()
-            .map(|file| (file, false))
-            .chain(discovered.into_iter().map(|file| (file, true)))
+        let touched_paths: Vec<String> = touched
+            .iter()
+            .filter(|f| {
+                let (cfg_root, file_cfg) = resolve_stop_file_cfg(f);
+                let ext = js::to_lower_case(&jsp::extname(f));
+                file_enabled_for_stop(&cfg_root, &file_cfg)
+                    && !has_path_traversal(f)
+                    && !is_sensitive_path(f)
+                    && !is_generated_path(f)
+                    && (ALLOWED_EXTS.contains(&ext.as_str())
+                        || match_configured_extension(f, &file_cfg.extensions).is_some())
+                    && !is_ignored_file(&rt.proc_cwd, f, &cfg_root, &file_cfg.ignore_files)
+                    && exists(f)
+                    && is_scan_target_inside_project(rt, f, root)
+            })
+            .take(STOP_MAX_FILES)
+            .cloned()
             .collect();
-        if touched.is_empty() {
-            first_skip.get_or_insert_with(|| result(
+        let design_inputs = stop_design_inputs(rt, root);
+        if crate::hook_claim::claim_stop(rt, &event, root, &touched_paths, &design_inputs) == crate::hook_claim::Claim::Duplicate {
+            // A duplicate says more than an empty root's skip, so it wins.
+            first_skip = Some(result(
                 &root_audit,
-                vec![("skipped", Value::from("no-touched-files")), ("durationMs", ms_since(started))],
+                vec![("skipped", Value::from("duplicate-event")), ("durationMs", ms_since(started))],
             ));
-            continue;
-        }
-        let mut root_memo = if at_session_cwd { platform_memo.clone() } else { None };
-        if let Some(skip) = native_skip(&root_audit, root, &mut root_memo) {
-            first_skip.get_or_insert(skip);
             continue;
         }
         let mut scans = HashMap::new();
         let mut groups: Vec<Group> = Vec::new();
         let mut dirty = false;
-        for (file_path, found) in &touched {
-            if *found && discovered_scanned >= STOP_MAX_FILES {
+        for file_path in &touched {
+            if scanned >= STOP_MAX_FILES {
                 break;
-            }
-            if !*found && scanned >= STOP_MAX_FILES {
-                continue;
             }
             if has_path_traversal(file_path)
                 || is_sensitive_path(file_path)
@@ -876,22 +1070,22 @@ pub fn run_stop_hook(rt: &Runtime, stdin: &str) -> RunResult {
             {
                 continue;
             }
+            let (file_cfg_root, file_config) = resolve_stop_file_cfg(file_path);
+            if !file_enabled_for_stop(&file_cfg_root, &file_config) {
+                continue;
+            }
             let ext = js::to_lower_case(&jsp::extname(file_path));
-            let configured = match_configured_extension(file_path, &root_config.extensions);
+            let configured = match_configured_extension(file_path, &file_config.extensions);
             if !ALLOWED_EXTS.contains(&ext.as_str()) && configured.is_none() {
                 continue;
             }
-            if is_ignored_file(&rt.proc_cwd, file_path, root, &root_config.ignore_files) {
+            if is_ignored_file(&rt.proc_cwd, file_path, &file_cfg_root, &file_config.ignore_files) {
                 continue;
             }
             if !exists(file_path) || !is_scan_target_inside_project(rt, file_path, root) {
                 continue;
             }
-            if *found {
-                discovered_scanned += 1;
-            } else {
-                scanned += 1;
-            }
+            scanned += 1;
             let content = match std::fs::read(file_path) {
                 Ok(b) => String::from_utf8_lossy(&b).into_owned(),
                 Err(_) => continue,
@@ -899,40 +1093,32 @@ pub fn run_stop_hook(rt: &Runtime, stdin: &str) -> RunResult {
             if crate::hook_lib::has_live_preview_markers(&content) {
                 continue;
             }
-            let use_html_engine = uses_html_engine(file_path, &root_config.extensions);
+            let use_html_engine = uses_html_engine(file_path, &file_config.extensions);
             let scan = scans.entry(file_path.clone()).or_insert_with(|| {
-                design_system_options_for_file(rt, &root_config, root, file_path)
+                design_system_options_for_file_content(
+                    rt,
+                    &file_config,
+                    &file_cfg_root,
+                    file_path,
+                    Some(&content),
+                )
             });
-            // JS: a detector failure tells us nothing about the file. Leave
-            // whatever was remembered alone rather than recording an empty scan
-            // as truth. (detectText cannot throw here: the Rust engine returns
-            // findings directly.)
             let findings = if use_html_engine {
-                match detector_detect_html(rt, file_path, scan) {
+                match detector_detect_html_source(rt, &content, file_path, scan) {
                     Ok(f) => f,
                     Err(_) => continue,
                 }
             } else {
                 detector_detect_text(&content, file_path, scan)
             };
-            if !use_html_engine {
-                stop_baseline::reconcile(&mut root_cache, &session_id, file_path, &findings);
-            }
-            let filtered = filter_findings(findings, &root_config);
-            let classified = stop_baseline::classify(&root_cache, &session_id, file_path, use_html_engine, filtered.clone());
+            stop_baseline::reconcile(&mut root_cache, &session_id, file_path, &findings);
+            let filtered = filter_findings(findings, &file_config);
+            let classified = stop_baseline::classify(&root_cache, &session_id, file_path, filtered.clone());
             pre_existing += classified.pre_existing;
             new_findings += classified.new;
-            unknown += classified.unknown;
-            // Occurrence numbers come from the whole scan: classify drops the
-            // pre-existing findings, and counting over the survivors would
-            // shift the keys of the ones that stay.
             let keys = finding_cache_keys(&filtered);
-            let kept_keys: Vec<String> = classified.kept.iter().map(|&i| keys[i].clone()).collect();
-            let fresh = dedupe_against_cache(&classified.findings, &kept_keys, &mut root_cache, &session_id, file_path);
-            // JS: sync to the live scan, including empty. Remembering only
-            // `fresh` (or skipping the write on a clean Stop) left stale keys in
-            // place, so a finding that was fixed and later reintroduced never
-            // fired again.
+            let fresh_pairs = filter_unreported_findings(rt, root, file_path, &classified.findings, &already_reported);
+            let fresh: Vec<Finding> = fresh_pairs.iter().map(|(f, _)| f.clone()).collect();
             remember_findings(&mut root_cache, &session_id, file_path, &keys);
             dirty = true;
             if !fresh.is_empty() {
@@ -942,7 +1128,15 @@ pub fn run_stop_hook(rt: &Runtime, stdin: &str) -> RunResult {
                 });
             }
         }
-        passes.push(RootPass { cwd: root.clone(), config: root_config, cache: root_cache, groups, scans, dirty });
+        passes.push(RootPass {
+            cwd: root.clone(),
+            config: root_config,
+            cache: root_cache,
+            groups,
+            scans,
+            newly_reported: Vec::new(),
+            dirty,
+        });
     }
     if passes.is_empty() {
         // Every root fell out at a gate: report the first, as a single root did.
@@ -954,13 +1148,15 @@ pub fn run_stop_hook(rt: &Runtime, stdin: &str) -> RunResult {
     if passes.len() > 1 {
         audit.insert("roots".into(), Value::from(passes.len()));
     }
-    audit.insert("scannedFiles".into(), Value::from(scanned + discovered_scanned));
+    audit.insert("scannedFiles".into(), Value::from(scanned));
     audit.insert("preExistingFindings".into(), Value::from(pre_existing));
     audit.insert("newFindings".into(), Value::from(new_findings));
-    audit.insert("unknownFindings".into(), Value::from(unknown));
     let emitting: Vec<usize> = (0..passes.len()).filter(|&i| !passes[i].groups.is_empty()).collect();
     if emitting.is_empty() {
-        for pass in passes.iter().filter(|p| p.dirty) {
+        for pass in passes.iter().filter(|p| {
+            p.dirty
+                && (exists(&jsp::join(&[&p.cwd, ".impeccable"])) || exists(&get_cache_path(&p.cwd)))
+        }) {
             persist_cache(rt, &pass.cwd, &pass.cache);
         }
         return result(
@@ -977,57 +1173,43 @@ pub fn run_stop_hook(rt: &Runtime, stdin: &str) -> RunResult {
     // from several roots render as one grouped list, root by root, with paths
     // relative to the session cwd so each names its project.
     let lead = emitting[0];
-    let fresh_groups: Vec<Group> = emitting.iter().flat_map(|&i| std::mem::take(&mut passes[i].groups)).collect();
-    let display_cwd = if emitting.len() == 1 { passes[lead].cwd.clone() } else { session_cwd.clone() };
+    let mut fresh_groups: Vec<Group> = Vec::new();
+    let mut group_roots: Vec<usize> = Vec::new();
+    for &i in &emitting {
+        for g in std::mem::take(&mut passes[i].groups) {
+            fresh_groups.push(g);
+            group_roots.push(i);
+        }
+    }
+    let lead_cwd = passes[lead].cwd.clone();
+    let display_cwd = if emitting.len() == 1 { lead_cwd.clone() } else { session_cwd.clone() };
     let config = passes[lead].config.clone();
     let scan = passes[lead].scans[&fresh_groups[0].file_path].clone();
-    let short = footer_mode_short(&mut passes[lead].cache, &session_id);
-    let first_unknown = fresh_groups.iter().flat_map(|group| &group.findings)
-        .position(|f| f.name.starts_with("[attribution unknown]"));
-    let mut attribution_note = if first_unknown.is_some() {
-        format!("{ENVELOPE_PREFIX} {}", stop_baseline::UNKNOWN_NOTE)
-    } else {
-        String::new()
-    };
-    // Findings and attribution take priority. Append the lower-priority stale
-    // DESIGN.md notice only if it fits, without consuming its session flag.
-    let render = |note: &str, render_config: &HookConfig| render_grouped_template(
+    let short = claim_footer_mode_short(rt, &mut passes[lead].cache, &mut session_state, &session_id);
+    let reserve = design_note_reserve(rt, &scan, &mut passes[lead].cache, &session_state, &session_id);
+    let rendered = render_grouped_template_with_shown(
         rt,
         &fresh_groups,
-        render_config,
+        &config,
         &RenderOpts {
             cwd: Some(display_cwd.clone()),
             short_footer: short,
-            reserve_chars: if note.is_empty() { 0.0 } else { (utf16_len(note) + 2) as f64 },
+            reserve_chars: reserve,
         },
     );
-    let mut rendered = render(&attribution_note, &config);
-    if !attribution_note.is_empty() && !rendered.lines().any(|line| {
-        line.starts_with("- ") && (line.contains("[attribution unknown]") || line.contains("[new]"))
-    }) {
-        // At the minimum budget, a grouped header and policy footer may crowd
-        // out even the first finding. Shorten the notice before losing it.
-        attribution_note = format!("{ENVELOPE_PREFIX} {}", stop_baseline::COMPACT_UNKNOWN_NOTE);
-        rendered = render(&attribution_note, &config);
+    let note_before = session_state.design_note_shown;
+    let text = append_design_system_note_once(
+        rt,
+        &rendered.text,
+        &scan,
+        &mut passes[lead].cache,
+        &mut session_state,
+        &session_id,
+        &config,
+    );
+    if !note_before && session_state.design_note_shown {
+        session_delta.design_note_shown = true;
     }
-    // maxFindings / maxChars may also remove all unknown findings. Do not
-    // attach their guidance to an output that only shows confirmed new debt.
-    let shows_unknown = rendered.lines().any(|line| {
-        line.starts_with("- ") && line.contains("[attribution unknown]")
-    });
-    if !shows_unknown {
-        if let Some(prefix @ 1..) = first_unknown {
-            // Reclaim the unused notice budget for the known-new prefix.
-            // Keep the unknown suffix omitted: simply expanding the budget
-            // could reveal an unknown finding without its required guidance.
-            let mut visible_config = config.clone();
-            visible_config.limits.max_findings = cap_of(&config).min(prefix) as f64;
-            rendered = render("", &visible_config);
-        }
-    }
-    let text = if shows_unknown { format!("{attribution_note}\n\n{rendered}") } else { rendered };
-    let text =
-        append_design_system_note_once(rt, &text, &scan, &mut passes[lead].cache, &session_id, &config);
     // Findings shown over a comp build already recorded as shipped: a fix voids
     // that finish, so say so with the findings, not after the agent stops.
     let note = match passes.iter().position(|p| p.cwd == session_cwd) {
@@ -1045,12 +1227,37 @@ pub fn run_stop_hook(rt: &Runtime, stdin: &str) -> RunResult {
         Some(note) => format!("{text}\n\n{note}"),
         None => text,
     };
+    for &(gi, fi) in &rendered.shown {
+        let pass_idx = group_roots[gi];
+        let root_cwd = passes[pass_idx].cwd.clone();
+        let k = reported_finding_key(
+            rt,
+            &root_cwd,
+            &fresh_groups[gi].file_path,
+            &fresh_groups[gi].findings[fi],
+        );
+        if !passes[pass_idx].newly_reported.contains(&k) {
+            passes[pass_idx].newly_reported.push(k.clone());
+        }
+        session_delta.record_reported(&root_cwd, &k);
+    }
     for &i in &emitting {
-        commit_footer_shown(rt, &mut passes[i].cache, &session_id, &text);
+        let reported_keys = passes[i].newly_reported.clone();
+        let footer_before = session_state.footer_shown;
+        commit_footer_shown(rt, &mut passes[i].cache, &mut session_state, &session_id, &text);
+        if !footer_before && session_state.footer_shown {
+            session_delta.footer_shown = true;
+        }
+        if !reported_keys.is_empty() {
+            record_reported_findings(&mut passes[i].cache, &session_id, &reported_keys);
+        }
         passes[i].dirty = true;
     }
     for pass in passes.iter().filter(|p| p.dirty) {
         persist_cache(rt, &pass.cwd, &pass.cache);
+    }
+    if named_session && !session_delta.is_empty() {
+        crate::hook_sessions::save_session_state(rt, &session_id, &session_delta);
     }
     let all: usize = fresh_groups.iter().map(|g| g.findings.len()).sum();
     RunResult {
@@ -1071,16 +1278,28 @@ pub fn run_stop_hook(rt: &Runtime, stdin: &str) -> RunResult {
 /// JS: hook.mjs#isStopEvent(stdinJson)
 fn is_stop_event(stdin: &str) -> bool {
     // JS: hook.mjs#stdinIsStop routes on the raw stdin via hook-lib's
-    // isStopEvent, which matches Claude's `hook_event_name: "Stop"` and
-    // Grok Build's `hookEventName: "stop"`.
+    // isStopEvent, which matches `hook_event_name: "Stop"` / `"AfterAgent"`
+    // and Antigravity's camelCase Stop envelopes.
     match serde_json::from_str::<Value>(stdin) {
         Ok(Value::Object(o)) => crate::hook_lib::is_stop_event(&o),
         _ => false,
     }
 }
 
+fn antigravity_stdin(rt: &Runtime, stdin: &str) -> bool {
+    match serde_json::from_str::<Value>(stdin) {
+        Ok(Value::Object(o)) => resolve_harness(rt, Some(&o)) == "antigravity",
+        _ => rt.env("IMPECCABLE_HOOK_HARNESS") == Some("antigravity"),
+    }
+}
+
 /// `impeccable hook` (hook.mjs main). Returns the exit code (always 0).
 pub fn run(rt: &Runtime, stdin: &str, io: &mut impeccable_common::Io) -> i32 {
+    run_with_session_lines(rt, stdin, io, &mut |_, _| {})
+}
+
+pub fn run_with_session_lines(rt: &Runtime, stdin: &str, io: &mut impeccable_common::Io,
+    lines: &mut dyn FnMut(&mut impeccable_common::Io, &str)) -> i32 {
     if let Ok(Value::Object(event)) = serde_json::from_str::<Value>(stdin) {
         if event.get("hook_event_name").and_then(Value::as_str) == Some("BeforeTool")
             && resolve_harness(rt, Some(&event)) == "gemini" {
@@ -1094,11 +1313,19 @@ pub fn run(rt: &Runtime, stdin: &str, io: &mut impeccable_common::Io) -> i32 {
         }
         if event.get("hook_event_name").and_then(Value::as_str) == Some("SessionStart") {
             let cwd = rt.resolve(&[event.get("cwd").and_then(Value::as_str).unwrap_or(&rt.proc_cwd)]);
-            if !truthy(rt.env("IMPECCABLE_HOOK_DISABLED")) && resolve_harness(rt, Some(&event)) == "claude"
-                && read_config(&cwd).enabled {
-                if let Some(session) = event.get("session_id").and_then(Value::as_str) {
-                    crate::build_completion::persist_session_identity(rt, session);
+            let harness = resolve_harness(rt, Some(&event));
+            // How we build's lines don't follow a project's design-hook setting: once they've left
+            // the rule file for the hook, that would leave the project with neither.
+            if !truthy(rt.env("IMPECCABLE_HOOK_DISABLED")) && matches!(harness, "claude" | "codex") {
+                if harness == "claude" && read_config(&cwd).enabled {
+                    if let Some(session) = event.get("session_id").and_then(Value::as_str) {
+                        crate::build_completion::persist_session_identity(rt, session);
+                    }
                 }
+                let original = io.cwd.clone();
+                io.cwd = std::path::PathBuf::from(&cwd);
+                lines(io, harness);
+                io.cwd = original;
             }
             return 0;
         }
@@ -1111,9 +1338,24 @@ pub fn run(rt: &Runtime, stdin: &str, io: &mut impeccable_common::Io) -> i32 {
     } else {
         run_hook(rt, stdin)
     };
-    write_audit_log(rt, &result.audit, &rt.proc_cwd);
+    let fast_non_ui_skip = matches!(
+        result.audit.get("skipped").and_then(Value::as_str),
+        Some("no-file-path" | "extension" | "plain-script" | "no-touched-files")
+    );
+    let audit_cwd = str_field(&result.audit, "cwd").unwrap_or(&rt.proc_cwd);
+    if !fast_non_ui_skip
+        || rt.env("IMPECCABLE_HOOK_LOG").is_some_and(|v| !v.is_empty())
+        || exists(&jsp::join(&[audit_cwd, ".impeccable"]))
+    {
+        write_audit_log(rt, &result.audit, &rt.proc_cwd);
+    }
     if !result.stdout.is_empty() {
         io.out(&result.stdout);
+    } else if antigravity_stdin(rt, stdin) {
+        // Antigravity reads hook stdout as JSON; an early skip (disabled, no
+        // file, duplicate, a Stop with nothing to report) still answers with
+        // the empty object.
+        io.out("{}");
     }
     0
 }

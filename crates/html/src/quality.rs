@@ -15,7 +15,7 @@ use impeccable_core::checks::measures::{
 use impeccable_core::checks::rules::RuleHit;
 use impeccable_core::checks::text_context::FinePrint;
 use impeccable_core::checks::text_rules::{
-    font_weight_number, is_bold_title_leading, is_cjk_text, is_line_clamp,
+    font_weight_number, is_arabic_text, is_bold_title_leading, is_cjk_text, is_line_clamp,
     is_under_ui_text_floor, justifies_without_word_spaces_text, tracking_is_crushed,
     ALL_CAPS_LONG_RUN, JUSTIFY_NARROW_CHARS_PER_LINE, LEADING_CAPS_LABEL_MIN_RATIO, LEADING_DISPLAY_TYPE_PX,
     LEADING_HEADING_CONTEXT, NON_RENDERED_TAGS, QUALITY_TEXT_TAGS, SMALLPRINT_TEXT_FLOOR_PX,
@@ -420,7 +420,9 @@ fn has_unresolved_var(value: &str) -> bool {
 
 fn side_len(style: &StyleValues, key: &str, font_size: Option<f64>) -> Option<f64> {
     let value = sv_opt(style, key)?;
-    if has_unresolved_var(value) {
+    // An unresolved var(), or a math function this engine does not evaluate
+    // (`clamp()`, `calc()`, #1605), may be any length: unknown.
+    if value.contains('(') {
         return None;
     }
     let at = |fs: f64| resolve_length_px(Some(value), fs).unwrap_or(0.0);
@@ -429,6 +431,132 @@ fn side_len(style: &StyleValues, key: &str, font_size: Option<f64>) -> Option<f6
         // Unknown only when the side depends on the font size (em, %).
         None => (at(0.0) == at(1.0)).then(|| at(0.0)),
     }
+}
+
+/// The room a block centred by auto inline margins keeps on each side when
+/// its width takes a fixed length off its container's (#1721):
+/// `calc(100% - 32px)`, or a `min()` with such an arm
+/// (`min(1160px, 100% - 32px)`), leaves at least 16px either side at any
+/// container width. Auto margins only centre an in-flow block, and any
+/// other width (a `max-width` cap, `max()`, `vw`, an arm this engine cannot
+/// read) leaves no room it can know, so those get none.
+fn centred_width_gap(el: &StaticElement<'_>, style: &StyleValues) -> Option<f64> {
+    let lower = |k: &str| js::to_lower_case(js::trim(sv(style, k)));
+    let width = lower("width");
+    if !width.contains("100%") || lower("marginLeft") != "auto" || lower("marginRight") != "auto" {
+        return None;
+    }
+    let block = match lower("display").as_str() {
+        "" => matches!(
+            el.tag_lower().as_str(),
+            "div" | "section" | "article" | "main" | "header" | "footer" | "nav" | "aside" | "form" | "ul" | "ol"
+        ),
+        d => matches!(d, "block" | "flow-root" | "flex" | "grid" | "list-item" | "table"),
+    };
+    // An item of a flex row may grow past its width (and its auto margins
+    // then take no space), and a minimum width may widen it back to the
+    // edges. A column's growth is vertical, and a zero minimum widens nothing.
+    let row_item = el.parent_element().is_some_and(|p| {
+        let ps = p.style();
+        matches!(js::to_lower_case(js::trim(sv(ps, "display"))).as_str(), "flex" | "inline-flex")
+            && !js::to_lower_case(js::trim(sv(ps, "flexDirection"))).starts_with("column")
+    });
+    let min_width = lower("minWidth");
+    let widens = !(min_width.is_empty()
+        || min_width == "auto"
+        || (!min_width.contains('(') && parse_float(&min_width) == 0.0));
+    if !block
+        || row_item
+        || widens
+        || !matches!(lower("float").as_str(), "" | "none")
+        || matches!(lower("position").as_str(), "absolute" | "fixed")
+    {
+        return None;
+    }
+    let calc = |v: &str| v.trim().strip_prefix("calc(").and_then(|v| v.strip_suffix(')')).map(str::to_string);
+    // A bare `100% - 32px` is only valid as a `min()` arm, or inside `calc()`.
+    let arms: Vec<String> = match width.strip_prefix("min(").and_then(|v| v.strip_suffix(')')) {
+        Some(args) => impeccable_core::color::split_top_level_commas(args)
+            .into_iter()
+            .map(|a| calc(&a).unwrap_or(a))
+            .collect(),
+        None => vec![calc(&width)?],
+    };
+    // A keyword arm (`auto`) makes the whole `min()` invalid, so the browser
+    // drops the width.
+    if arms.iter().any(|a| a.is_empty() || a.chars().all(|c| c.is_ascii_alphabetic() || c == '-')) {
+        return None;
+    }
+    arms.iter()
+        .filter_map(|arm| {
+            // `100% - <length>`, spaced as CSS requires, and a plain px or
+            // rem length only: nothing left to evaluate.
+            let rest = arm.trim().strip_prefix("100%")?;
+            let len = rest.trim_start().strip_prefix('-')?;
+            if !rest.starts_with(char::is_whitespace) || !len.starts_with(char::is_whitespace) {
+                return None;
+            }
+            let len = len.trim();
+            let (num, scale) = match len.strip_suffix("rem") {
+                Some(n) => (n, 16.0),
+                None => (len.strip_suffix("px")?, 1.0),
+            };
+            Some(num.parse::<f64>().ok()? * scale / 2.0)
+        })
+        .reduce(f64::max)
+}
+
+/// Whether `el` keeps its content off its top and bottom edges by centring
+/// it in a height, with no padding (#1596): a 44px touch row (`display: flex;
+/// align-items: center; min-height: 44px`) sets a 14px label about 13px off
+/// each edge. With no layout the content is one row: the box's own line and
+/// each child's line or declared height (a 24px chip), whichever is taller.
+/// Only text of label length is read as one line, and only a flex row as one
+/// row: a paragraph may wrap, and a column may stack, past the height to the
+/// edges. A child placed off centre (`align-self: stretch`) or sized to the
+/// box (`height: 100%`) can reach them too, as can one an offset moves, one
+/// that breaks its text onto a second line (`<br>`), or one whose height
+/// this engine cannot evaluate (`calc()`). What it still cannot see is a
+/// label wrapping in a box too narrow for it, or a row set to wrap.
+fn centres_clear_of_edges(el: &StaticElement<'_>, style: &StyleValues) -> bool {
+    let lower = |s: &StyleValues, k: &str| js::to_lower_case(js::trim(sv(s, k)));
+    if !matches!(lower(style, "display").as_str(), "flex" | "inline-flex")
+        || lower(style, "flexDirection").starts_with("column")
+        || lower(style, "alignItems") != "center"
+        || el.text_content_outside_templates().chars().filter(|c| c.is_alphabetic()).count()
+            > TRACKED_LABEL_MAX_CHARS
+        || el.query_selector_all("br").iter().any(|br| !in_template_below(br, el))
+    {
+        return false;
+    }
+    // A box's line at its own font size, and its band: that line or its
+    // declared height, whichever is taller. A percentage height follows a
+    // box this engine cannot measure, and a math function is unknown.
+    let band = |e: &StaticElement<'_>| -> Option<(f64, f64)> {
+        let s = e.style();
+        let fs = resolve_font_size_px(e)?;
+        let line = resolve_length_px(sv_opt(s, "lineHeight"), fs).unwrap_or(fs * 1.2);
+        let tallest = ["minHeight", "height"].iter().try_fold(line, |tallest, k| {
+            match js::trim(sv(s, k)) {
+                "" | "auto" => Some(tallest),
+                v if v.ends_with('%') => None,
+                _ => side_len(s, k, Some(fs)).map(|h| tallest.max(h)),
+            }
+        })?;
+        Some((line, tallest))
+    };
+    let Some((line, height)) = band(el) else {
+        return false;
+    };
+    let content = rendered_children(el).iter().try_fold(line, |tallest, c| {
+        if !matches!(lower(c.style(), "alignSelf").as_str(), "" | "auto" | "center")
+            || is_offset_static(c.style())
+        {
+            return None;
+        }
+        Some(tallest.max(band(c)?.1))
+    });
+    content.is_some_and(|content| height - content >= 8.0)
 }
 
 const PAD_KEYS: [&str; 4] = ["paddingTop", "paddingRight", "paddingBottom", "paddingLeft"];
@@ -544,6 +672,31 @@ fn is_transparent_wrapper_static(el: &StaticElement<'_>, style: &StyleValues) ->
     !has_nonblank_direct_text(el)
 }
 
+/// Whether a `<template>` between `el` and its descendant `d` keeps `d` from
+/// being laid out (#1693).
+fn in_template_below(d: &StaticElement<'_>, el: &StaticElement<'_>) -> bool {
+    let mut cur = d.parent_element();
+    while let Some(p) = cur {
+        if p.id() == el.id() {
+            return false;
+        }
+        if p.tag_lower() == "template" {
+            return true;
+        }
+        cur = p.parent_element();
+    }
+    false
+}
+
+/// `el.children()` minus `<template>`: `flatten_fragments` carries a template's
+/// content as ordinary descendants, but a browser never lays it out, so it
+/// neither reaches an edge nor insets one (#1693).
+fn rendered_children<'a>(el: &StaticElement<'a>) -> Vec<StaticElement<'a>> {
+    let mut children = el.children();
+    children.retain(|c| c.tag_lower() != "template");
+    children
+}
+
 /// Whether `el` keeps the container's text off side `s`.
 ///
 /// An element that holds one element and no text of its own is a pass-through
@@ -589,13 +742,17 @@ fn insulates_side(
     let insulates = |key: &str| {
         side_len(style, key, font_size).is_none_or(|v| v >= CHILD_INSULATE_THRESHOLD)
     };
-    if insulates(PAD_KEYS[s]) || (margins_count && insulates(MARGIN_KEYS[s])) {
+    if insulates(PAD_KEYS[s])
+        || (margins_count && insulates(MARGIN_KEYS[s]))
+        || (s % 2 == 0 && !is_offset_static(style) && centres_clear_of_edges(el, style))
+        || (s % 2 == 1 && !is_offset_static(style) && centred_width_gap(el, style).is_some_and(|g| g >= CHILD_INSULATE_THRESHOLD))
+    {
         return true;
     }
     if depth == 0 || el.has_direct_text_longer_than(4) || is_offset_static(style) {
         return false;
     }
-    let children = el.children();
+    let children = rendered_children(el);
     match children.as_slice() {
         [only] => insulates_side(
             only,
@@ -748,7 +905,7 @@ pub fn check_quality(q: &QualityInput<'_, '_>) -> Vec<RuleHit> {
     {
         let upper_tag = js::to_upper_case(tag);
         let el_position = sv(style, "position");
-        let children = el.children();
+        let children = rendered_children(el);
         if !FLUSH_SKIP_TAGS.contains(&upper_tag.as_str())
             && !q.has_direct_text
             && el_position != "fixed"
@@ -849,6 +1006,7 @@ pub fn check_quality(q: &QualityInput<'_, '_>) -> Vec<RuleHit> {
                     if side_bounded
                         && pad[s].is_some_and(|v| v <= PAD_THRESHOLD)
                         && !children_insulate[s]
+                        && !(s % 2 == 0 && centres_clear_of_edges(el, style))
                     {
                         flush_sides.push(side_names[s]);
                     }
@@ -856,7 +1014,7 @@ pub fn check_quality(q: &QualityInput<'_, '_>) -> Vec<RuleHit> {
                 if !flush_sides.is_empty() {
                     let has_text_child = children
                         .iter()
-                        .any(|c| utf16_len(js::trim(&c.text_content())) > 4);
+                        .any(|c| utf16_len(js::trim(&c.text_content_outside_templates())) > 4);
                     if has_text_child {
                         let cls_all = js::trim(el.class_name());
                         let cls = if cls_all.is_empty() {
@@ -1103,47 +1261,50 @@ pub fn check_quality(q: &QualityInput<'_, '_>) -> Vec<RuleHit> {
         }
     }
 
-    // --- Wide letter spacing on body text ---
-    if q.has_direct_text && text_len > 20 {
-        if let (Some(ls), Some(font_size)) = (q.letter_spacing_px, font_size) {
-            if ls > 0.0 && font_size > 0.0 {
-                let tracking_em = ls / font_size;
-                if tracking_em > 0.05 {
-                    // Wide tracking is the standard treatment for an
-                    // uppercase eyebrow, label or button. `text-transform`
-                    // says so outright, and capitals typed into the markup
-                    // take the same exemption under a sentence's length
-                    // when every letter is one and no transform lowers it.
-                    // A run inside the label length keeps the looser reading
-                    // it had (a CJK label with a Latin acronym); this engine
-                    // has no layout, so it counts as one line.
-                    let own = collapse_ws(js::trim(&el.text_content()));
-                    let every_letter_caps = utf16_len(&own) < ALL_CAPS_LONG_RUN
-                        && is_capitalized_run(&own)
-                        && own.chars().filter(|c| c.is_alphabetic()).all(|c| c.is_uppercase());
-                    let lowered = sv_opt(style, "textTransform") == Some("lowercase");
-                    let caps_label = sv_opt(style, "textTransform") == Some("uppercase")
-                        || (!lowered
-                            && (every_letter_caps
-                                || (text_len <= TRACKED_LABEL_MAX_CHARS && is_capitalized_run(&own))));
-                    // CJK text takes open tracking by convention, as the
-                    // browser engine and extreme-negative-tracking read it.
-                    // The script is read from the element's own text, not a
-                    // child's; text with no letters of its own is read whole.
-                    let cjk = {
-                        let direct = collapse_ws(js::trim(&el.direct_text()));
-                        let sample = if direct.chars().any(char::is_alphabetic) { &direct } else { &own };
-                        impeccable_core::checks::text_rules::is_cjk_text(sample)
-                    };
-                    if !caps_label && !cjk {
-                        findings.push(RuleHit::new(
-                            "wide-tracking",
-                            format!(
-                                "letter-spacing: {}em on body text",
-                                to_fixed(tracking_em, 2)
-                            ),
-                        ));
-                    }
+    // --- Wide letter spacing on body text (and any positive tracking on Arabic) ---
+    if let (Some(ls), Some(font_size)) = (q.letter_spacing_px, font_size) {
+        if ls > 0.0 && font_size > 0.0 {
+            let tracking_em = ls / font_size;
+            let direct = collapse_ws(js::trim(&el.direct_text()));
+            let has_direct_alpha = direct.chars().any(char::is_alphabetic);
+            if has_direct_alpha && is_arabic_text(&direct) {
+                findings.push(RuleHit::new(
+                    "wide-tracking",
+                    format!(
+                        "letter-spacing: {}em breaks cursive letter joins on Arabic text; set letter-spacing: 0",
+                        to_fixed(tracking_em, 2)
+                    ),
+                ));
+            } else if q.has_direct_text && text_len > 20 && tracking_em > 0.05 {
+                let own = collapse_ws(js::trim(&el.text_content()));
+                let script_sample = if has_direct_alpha { &direct } else { &own };
+                // Wide tracking is the standard treatment for an
+                // uppercase eyebrow, label or button. `text-transform`
+                // says so outright, and capitals typed into the markup
+                // take the same exemption under a sentence's length
+                // when every letter is one and no transform lowers it.
+                // A run inside the label length keeps the looser reading
+                // it had (a CJK label with a Latin acronym); this engine
+                // has no layout, so it counts as one line.
+                let every_letter_caps = utf16_len(&own) < ALL_CAPS_LONG_RUN
+                    && is_capitalized_run(&own)
+                    && own.chars().filter(|c| c.is_alphabetic()).all(|c| c.is_uppercase());
+                let lowered = sv_opt(style, "textTransform") == Some("lowercase");
+                let caps_label = sv_opt(style, "textTransform") == Some("uppercase")
+                    || (!lowered
+                        && (every_letter_caps
+                            || (text_len <= TRACKED_LABEL_MAX_CHARS && is_capitalized_run(&own))));
+                // CJK text takes open tracking by convention, as the
+                // browser engine and extreme-negative-tracking read it.
+                let cjk = is_cjk_text(script_sample);
+                if !caps_label && !cjk {
+                    findings.push(RuleHit::new(
+                        "wide-tracking",
+                        format!(
+                            "letter-spacing: {}em on body text",
+                            to_fixed(tracking_em, 2)
+                        ),
+                    ));
                 }
             }
         }
@@ -1250,4 +1411,28 @@ pub fn has_nonblank_direct_text(el: &StaticElement<'_>) -> bool {
     el.child_nodes()
         .iter()
         .any(|c| matches!(c, ChildNode::Text(t) if !js::trim(t).is_empty()))
+}
+
+#[cfg(test)]
+mod arabic_wide_tracking_tests {
+    use crate::engine::{detect_html_source, DetectHtmlOptions};
+    use std::path::Path;
+
+    #[test]
+    fn static_wide_tracking_flags_positive_tracking_on_short_uppercase_and_subtle_arabic() {
+        let html = r#"<!doctype html><html lang="ar"><head><meta charset="utf-8"><style>
+            .tiny { letter-spacing: 0.04em; font-size: 14px; }
+            .badge { text-transform: uppercase; letter-spacing: 0.08em; font-size: 12px; }
+            .prose { letter-spacing: 0.03em; font-size: 16px; }
+            .clean { letter-spacing: 0; font-size: 16px; }
+        </style></head><body>
+            <button class="tiny">دخول</button>
+            <span class="badge">تسجيل الدخول</span>
+            <p class="prose">مرحبا بكم في المنصة الجديدة لتجربة المستخدم</p>
+            <p class="clean">مرحبا بكم في المنصة الجديدة لتجربة المستخدم</p>
+        </body></html>"#;
+        let findings = detect_html_source(html, Path::new("arabic.html"), &DetectHtmlOptions::default());
+        let wide: Vec<_> = findings.iter().filter(|f| f.antipattern == "wide-tracking").collect();
+        assert_eq!(wide.len(), 3, "expected 4-char button + badge + subtle prose flagged, got: {wide:?}");
+    }
 }
