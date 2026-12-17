@@ -14,7 +14,8 @@ LIST=0
 [ "${1:-}" = "--list" ] && LIST=1
 
 fail() {
-  echo "$1"
+  # printf, not echo: dash's echo reads \c in a Windows path as "stop here"
+  printf '%s\n' "$1"
   exit 1
 }
 
@@ -67,6 +68,18 @@ need crates/account/src/pro/mod.rs 'if crate::OEG_ACCOUNT_DISABLED {' a
 need crates/account/src/http.rs 'return Err(ApiError::Network(crate::OEG_DISABLED_MSG.into()));' a
 need crates/cli/src/router.rs 'if impeccable_account::OEG_ACCOUNT_DISABLED =>' a
 need crates/cli/src/setup_report.rs 'impeccable_account::OEG_ACCOUNT_DISABLED ||' a
+need crates/cli/src/setup_report.rs 'if !impeccable_account::OEG_ACCOUNT_DISABLED && impeccable_account::taste::wanted_for(io, focus) {' a
+need crates/cli/src/router.rs '| "switches-refresh" | "agent-lines-refresh" | "try"' a
+before crates/cli/src/router.rs 'if impeccable_account::OEG_ACCOUNT_DISABLED =>' '"try" => crate::try_target::run(rest, io),' a
+need crates/cli/src/router.rs 'if verb == "context" && !impeccable_account::OEG_ACCOUNT_DISABLED {' a
+need crates/cli/src/router.rs 'if !impeccable_account::OEG_ACCOUNT_DISABLED && impeccable_account::switches::refresh_wanted(' a
+need crates/cli/src/router.rs 'if !impeccable_account::OEG_ACCOUNT_DISABLED && impeccable_account::design_file::claim_refresh(' a
+need crates/cli/src/router.rs 'if impeccable_account::OEG_ACCOUNT_DISABLED || !impeccable_account::design_sync::wanted(io, quiet) {' a
+if [ "$LIST" = 0 ]; then
+  [ "$(grep -cF 'saved.filter(|_| !impeccable_account::OEG_ACCOUNT_DISABLED)' crates/cli/src/router.rs)" -ge 2 ] ||
+    fail "fork patch a is missing: a saved critique or audit is uploaded"
+fi
+before crates/cli/src/router.rs '// Fork: an accepted variant is never uploaded as a prototype.' 'impeccable_account::prototypes::after_accept_quiet(' a
 
 # b) telemetry, update check and taste are off for good
 need crates/context/src/telemetry.rs 'pub const OEG_PHONE_HOME_DISABLED: bool = true;' b
@@ -97,7 +110,9 @@ for d in skill/scripts plugin/skills/impeccable/scripts; do
   before "$d/impeccable.cmd" 'if not exist "%run%" goto no_binary' 'goto no_checksum' d
   deny "$d/impeccable" 'curl|wget|IMPECCABLE_DOWNLOAD_BASE|command -v impeccable|\.impeccable/bin|\.verified|\$\{IMPECCABLE_BIN' d \
     'curl -fsSL "$url"' 'wget -q "$url"' 'echo $IMPECCABLE_DOWNLOAD_BASE' 'command -v impeccable' 'p=$HOME/.impeccable/bin' 'touch x.verified' 'echo ${IMPECCABLE_BIN}'
-  need "$d/impeccable.cmd" 'certutil -hashfile' d
+  need "$d/impeccable.cmd" '"%SystemRoot%\System32\certutil.exe" -hashfile' d
+  deny "$d/impeccable.cmd" '^[[:space:]]*certutil[[:space:]]' d \
+    'certutil -hashfile "%~1" SHA256'
   need "$d/impeccable.cmd" 'set "run=%~dp0bin\windows-%arch%\impeccable.exe"' d
   deny "$d/impeccable.cmd" 'curl|IMPECCABLE_DOWNLOAD_BASE|where impeccable|IMPECCABLE_HOME|\.verified|%IMPECCABLE_BIN%' d \
     'curl -o x y' 'set u=%IMPECCABLE_DOWNLOAD_BASE%' 'where impeccable' 'set h=%IMPECCABLE_HOME%' 'type x.verified' 'set b=%IMPECCABLE_BIN%'
@@ -105,7 +120,7 @@ done
 
 # d) every provider copy of the launcher is the hardened one from skill/scripts
 if [ "$LIST" = 0 ]; then
-  copies=$(find . -path ./target -prune -o -type f -path '*/skills/impeccable/scripts/impeccable' -print)
+  copies=$(find . -path ./target -prune -o -type f -path '*skills/impeccable/scripts/impeccable' -print)
   [ "$(echo "$copies" | grep -c .)" -ge 20 ] || fail "fork patch d: fewer than 20 launcher copies found, the check measures nothing"
   for c in $copies; do
     cd_=$(dirname "$c")
@@ -150,11 +165,15 @@ fi
 deny crates/skills/src/engine_binary.rs 'bundle::|download\(|fetch_binary|DOWNLOAD_BASE|asset_url' d \
   'use crate::bundle::get;' 'let r = download(u);' 'fn fetch_binary() {}' 'const DOWNLOAD_BASE: &str = "";' 'let a = asset_url(t);'
 if [ "$LIST" = 0 ]; then
-  if [ -e crates/cli/src/loop_install.rs ] || [ -e crates/cli/src/loop_connect.rs ]; then
-    fail "fork patch d lost: the Loop modules are back"
-  fi
+  for m in loop_install loop_connect loop_listen loop_signin designer designer_hook; do
+    [ ! -e "crates/cli/src/$m.rs" ] || fail "fork patch d lost: the Loop module $m.rs is back"
+  done
 fi
 need crates/cli/src/router.rs 'impeccable loop: im OEG-Fork entfernt' d
+need crates/cli/src/router.rs '"loop" | "designer" | "designer-hook" => {' d
+need crates/cli/src/oeg_no_loop.rs 'pub(crate) fn loop_harnesses() -> Vec<LoopHarness> {' d
+deny crates/cli/src/lib.rs '^[[:space:]]*(pub(\([a-z]+\))? )?mod (loop_[a-z_]+|designer(_hook)?);' d \
+  'mod loop_connect;' 'pub(crate) mod loop_listen;' 'mod designer;' 'mod designer_hook;'
 
 # d) help comes from the bundled command metadata, not from /api/commands
 need crates/skills/src/commands.rs 'serde_json::from_str(impeccable_context::pin::COMMAND_METADATA_JSON).ok()?' d
@@ -175,6 +194,12 @@ need crates/context/src/generate_image.rs 'pub(crate) const OEG_REMOTE_IMAGES_DI
 need crates/context/src/generate_image.rs 'if OEG_REMOTE_IMAGES_DISABLED {' g
 need crates/cli/src/router.rs 'const OEG_GOOGLE_FONTS_DISABLED: bool = true;' g
 need crates/cli/src/router.rs 'impeccable font-match: im OEG-Fork deaktiviert' g
+need crates/context/src/font_fetch.rs 'pub const OEG_GOOGLE_FONTS_DISABLED: bool = true;' g
+need crates/context/src/font_fetch.rs 'impeccable font-fetch: im OEG-Fork deaktiviert' g
+if [ "$LIST" = 0 ]; then
+  [ "$(grep -cF 'if OEG_GOOGLE_FONTS_DISABLED' crates/context/src/font_fetch.rs)" -ge 2 ] ||
+    fail "fork patch g is missing: font-fetch reaches Google Fonts"
+fi
 deny crates/context/src/serve_question.rs 'src [^;"]*https://fonts\.(googleapis|gstatic)\.com' g \
   'x = "font-src https://fonts.gstatic.com";' 'x = "style-src https://fonts.googleapis.com";'
 need crates/context/src/serve_question.rs 'const PAGE_CSP: &str = "img-src '"'"'self'"'"' data: blob:";' g
@@ -201,7 +226,7 @@ if [ "$LIST" = 0 ]; then
     fail "fork: the feature upstream-account-tests is back"
   fi
 fi
-for f in crates/account/tests/login.rs crates/cli/tests/health.rs; do need "$f" '#![cfg(any())]' t; done
+for f in crates/account/tests/login.rs; do need "$f" '#![cfg(any())]' t; done
 # the launcher tests check the fork contract, not the upstream download
 if [ "$LIST" = 0 ]; then
   [ ! -e tests/launcher-download.test.mjs ] || fail "fork: tests/launcher-download.test.mjs (upstream download) is back"
@@ -222,8 +247,32 @@ if [ "$LIST" = 0 ]; then
     /impeccable\.style|releases\/download/ { print F ":" FNR ": " $0 }
   ' "$f"; done)
   for d in skill/scripts plugin/skills/impeccable/scripts; do
-    hits="$hits$(grep -nE 'impeccable\.style|releases/download' "$d/impeccable" "$d/impeccable.cmd" || true)"
+    # one hit per line: the named exceptions below filter line by line
+    hits="$hits
+$(grep -nE 'impeccable\.style|releases/download' "$d/impeccable" "$d/impeccable.cmd" || true)"
   done
+  # Named exceptions: lines that name the domain without reaching it. Each one must still
+  # be in its file (a stale exception fails), and only the exact text is let through.
+  #   world.rs     refuses the public website as an account issuer (a deny, kept as it is)
+  #   journeys.rs  support address in a refusal text of a switched-off verb
+  #   usage_question.rs  privacy pointer in the usage question, never asked (telemetry off)
+  #   detect lib.rs      "More:" line of the Pro help, printed only by the switched-off `pro`
+  #   sarif.rs     informationUri in the SARIF output, a documentation link, no request
+  allow='crates/account/src/world.rs	if matches!(host.as_deref(), Some("impeccable.style" | "www.impeccable.style")) {
+crates/account/src/journeys.rs	Email support@impeccable.style to sort it out.
+crates/context/src/usage_question.rs	Thanks for helping! Details: impeccable.style/privacy\n";
+crates/context/src/usage_question.rs	More details: impeccable.style/privacy\n";
+crates/detect/src/lib.rs	More: https://impeccable.style/pro
+crates/detect/src/sarif.rs	const INFORMATION_URI: &str = "https://impeccable.style";'
+  printf '%s\n' "$allow" | while IFS='	' read -r af at; do
+    grep -qF -- "$at" "$af" || { printf '%s\n' "fork guard: stale exception in check f: '$at' not in $af"; exit 1; }
+  done || exit 1
+  # ENVIRON, not -v: -v would turn the \n inside the texts into a line break.
+  hits=$(printf '%s\n' "$hits" | ALLOW="$allow" awk '
+    BEGIN { n = split(ENVIRON["ALLOW"], rows, "\n"); for (i = 1; i <= n; i++) { split(rows[i], kv, "\t"); f[i] = kv[1]; t[i] = kv[2] } }
+    $0 == "" { next }
+    { for (i = 1; i <= n; i++) if (index($0, f[i] ":") == 1 && index($0, t[i]) > 0) next; print }
+  ')
   [ -z "$hits" ] || { echo "$hits"; fail "fork patch f lost: impeccable.style or releases/download in the source"; }
   echo "fork patches present"
 fi
