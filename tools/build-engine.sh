@@ -40,12 +40,14 @@ mkdir -p "$OUT/cargo-home" "$OUT/target"
 
 docker pull --quiet "$IMAGE" >/dev/null
 
+# --init: a small init process as PID 1 reaps orphaned children, as on a host. Without it,
+# a test that kills a hanging child process sees it linger as a zombie.
 # RUSTUP_TOOLCHAIN makes rustup use the image's toolchain as it is: rust-toolchain.toml
 # also lists the wasm32 target, which rustup would install from the network (and
 # the engine binary does not need it).
 run() {
   net=$1; src_mode=$2; shift 2
-  docker run --rm --network "$net" --user "$(id -u):$(id -g)" \
+  docker run --rm --init --network "$net" --user "$(id -u):$(id -g)" \
     -v "$ROOT:/src:$src_mode" -v "$OUT/cargo-home:/cargo" -v "$OUT/target:/target" \
     -w /src \
     -e HOME=/tmp -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target \
@@ -68,8 +70,8 @@ run none ro env CARGO_NET_OFFLINE=true cargo build --release --frozen -p impecca
 # The tests build into a separate target directory, so the release binary above
 # stays the one that was compared.
 #
-# Skipped by exact name: the tests that drive a real Chromium (tests/motion.rs and one
-# test of tests/component_capture.rs). The pinned image has no browser and the run has
+# Skipped by exact name: the tests that drive a real Chromium (tests/motion.rs and two
+# tests of tests/component_capture.rs). The pinned image has no browser and the run has
 # no network to fetch one. --exact keeps unit tests with the same words in their path
 # (motion::tests::motion_*) running; a new browser test fails loudly instead of being
 # skipped silently.
@@ -77,7 +79,8 @@ BROWSER_TESTS='captures_code_and_png_with_real_pixels_and_rejects_missing_inputs
 motion_clipped motion_crossfade_dip motion_crossfade_overexposure motion_entrance_replay motion_grid_gap
 motion_late_hover motion_orphan_linger motion_paint_order_swap motion_playback_rate motion_playback_reverse
 motion_pseudo_twins motion_setup_reaches_the_open_state_before_an_exit motion_shadow_toggle motion_sibling
-motion_smooth motion_swap motion_web_component'
+motion_smooth motion_swap motion_web_component
+local_only_font_face_fallbacks_pass_while_url_font_failures_still_fail'
 if [ "${ENGINE_TEST:-}" = 1 ]; then
   set --
   for t in $BROWSER_TESTS; do set -- "$@" --skip "$t"; done

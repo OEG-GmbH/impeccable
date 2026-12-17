@@ -65,9 +65,11 @@ exit /b 0
 :sha256
 rem Sets actual to the sha256 of %~1, empty when certutil fails. %~2 is the
 rem scratch file for its output. Check certutil's status before parsing: its
-rem error text on stdout is not a digest.
+rem error text on stdout is not a digest. certutil is called by its full path:
+rem MSYS2 puts NSS's unrelated certutil ahead of System32 on PATH, and cmd
+rem looks in the working directory first (upstream #2236, #1735).
 set "actual="
-certutil -hashfile "%~1" SHA256 >"%~2" 2>nul
+"%SystemRoot%\System32\certutil.exe" -hashfile "%~1" SHA256 >"%~2" 2>nul
 if errorlevel 1 goto sha256_done
 for /f "usebackq skip=1 delims=" %%h in ("%~2") do if not defined actual set "actual=%%h"
 if not defined actual goto sha256_done

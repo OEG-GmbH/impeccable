@@ -76,6 +76,7 @@ if (IS_BROWSER && !__impeccable) {
       designSystem: config.designSystem == null ? null : config.designSystem,
       lineLengthMax: config.lineLengthMax == null ? null : config.lineLengthMax,
       skipScan: config.skipScan === true,
+      unfoldRepeats: config.unfoldRepeats === true,
     });
   }
 
@@ -265,7 +266,7 @@ if (IS_BROWSER && !__impeccable) {
     for (const candidate of unresolved) {
       let el = null;
       try {
-        el = document.querySelector(candidate.selector);
+        el = __impeccableQueryAll(candidate.selector)[0] || null;
       } catch {
         el = null;
       }

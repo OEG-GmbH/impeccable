@@ -31,7 +31,7 @@ Flags:
                      .impeccable/config.local.json or config.json, then BROWSER, then
                      the platform opener) and wait for it (60 s unless
                      --wait-for-browser says otherwise). On a harness with its own
-                     browser (Cursor, Claude Code) the flag is ignored unless
+                     browser (Grok Build, Claude Code) the flag is ignored unless
                      IMPECCABLE_BROWSER or the config's `browser` names one: the
                      page comes from the harness browser, never a second window
   --target <path>    optional; the file that renders the element (the boot's --target)
@@ -50,7 +50,7 @@ Flags:
                      the target.
 
 With no page connected and neither --open nor --wait-for-browser, the verdict
-is browser_needed with devUrl and the harness's way to open it (Cursor
+is browser_needed with devUrl and the harness's way to open it (Grok Build
 browser_navigate, Claude Code's Browser pane, Codex: --open or the user), so no
 second browser is ever launched behind a harness that has one.
 
@@ -224,7 +224,7 @@ fn instructions_for(result: &Map<String, Value>, self_cmd: &str) -> Option<Strin
                 "The selector matched nothing on the open page. Derive a better selector from the page source (an id, a unique class, or a landmark), or add --text with a snippet of the element's visible text.".to_string()
             }
         }
-        "ambiguous" => format!("The selector matched {} elements. Either target their common container instead, or disambiguate with --text \"<visible text>\" or --index <1-based position>. The candidates are listed in this output.", n("matchCount")),
+        "ambiguous" => format!("The selector matched {} elements. Either target their common container instead, or disambiguate with --text '<visible text>' or --index <1-based position>. The candidates are listed in this output.", n("matchCount")),
         "index_out_of_range" => format!("--index is out of range: only {} match(es). Use an index from 1 to {}.", n("matchCount"), n("matchCount")),
         "busy" => {
             if s("reason") == "agent_target_in_flight" {
@@ -254,7 +254,7 @@ fn open_ignored_note(result: &Map<String, Value>) -> &'static str {
 fn open_in_harness_hint(harness: &str, dev_url: &str, self_cmd: &str) -> String {
     let _ = self_cmd;
     match harness {
-        "cursor" => format!("Open {} with browser_navigate (Cursor's browser; it reuses the tab already on that origin).", dev_url),
+        "cursor" => format!("Open {} with browser_navigate (Grok Build's browser; it reuses the tab already on that origin).", dev_url),
         "claude-code" => format!("Open {} in the Browser pane: navigate the tab already on that origin (tabs_context lists them), or preview_start with that URL when the pane is closed.", dev_url),
         "codex" => format!("Codex has no browser tool: rerun this command with --open (the system browser opens {}), or give the user that URL.", dev_url),
         _ => format!("Open {} with your harness's browser tool, reusing a tab already on that origin; without one, rerun this command with --open (the system browser), or give the user that URL.", dev_url),
@@ -321,7 +321,7 @@ fn run_boot(args: &[String], original_cwd: &std::path::Path, io: &Io, dev_url_hi
         // caller already narrowed the list.
         if !env.contains_key("IMPECCABLE_DEV_URL_CANDIDATES") {
             let mut list = vec![hint.trim_end_matches('/').to_string() + "/"];
-            list.extend(crate::dev_url::candidates(None));
+            list.extend(crate::dev_url::candidates(None, Some(original_cwd)));
             env.insert("IMPECCABLE_DEV_URL_CANDIDATES".into(), list.join(","));
         }
     }
@@ -458,7 +458,7 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         return fail(io, json!({
             "ok": false,
             "error": "selector_required",
-            "_instructions": "Pass --selector with a CSS selector for the element to target. Derive it from the page source: prefer an id, a unique class, or a landmark section, and add --text \"<visible text>\" when the class repeats.",
+            "_instructions": "Pass --selector with a CSS selector for the element to target. Derive it from the page source: prefer an id, a unique class, or a landmark section, and add --text '<visible text>' when the class repeats.",
         }));
     }
     let action = flag(&flags, "action").unwrap_or("impeccable").to_string();
@@ -529,7 +529,7 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         if let Some(h) = &dev_url_hint {
             candidates.push(h.trim_end_matches('/').to_string() + "/");
         }
-        candidates.extend(crate::dev_url::candidates(env.get("IMPECCABLE_DEV_URL_CANDIDATES").map(String::as_str)));
+        candidates.extend(crate::dev_url::candidates(env.get("IMPECCABLE_DEV_URL_CANDIDATES").map(String::as_str), Some(&io.cwd)));
         if let Some(u) = crate::dev_url::probe(&candidates, &token) {
             return (Some(u), true);
         }

@@ -17,7 +17,9 @@
 #
 # Exit status: 3 when no engine binary is installed next to this script (the
 # git-delivered copies ship launcher-only: place the fork build there), 127
-# when a binary is there but refused; otherwise the engine's own status.
+# when a binary is there but refused; otherwise the engine's own status. One
+# exception to the 3: inside an OpenAI plugin's web sandbox, context and the
+# verbs that need a local computer answer with a hint and exit 0 (see below).
 set -eu
 
 # Space, tab and CR, made once: hooks run this launcher on every edit and turn
@@ -100,6 +102,7 @@ exec_verified() {
   # Checked before the digest, so a launcher-only copy on a platform the
   # manifest does not list yet still says "not installed".
   if [ ! -e "$candidate" ] && [ ! -L "$candidate" ]; then
+    openai_plugin_sandbox_fallback "$@" || :
     echo "impeccable: engine $version is not installed: no binary at $candidate" >&2
     echo "impeccable: the fork downloads nothing. Copy the fork build of $asset there (a regular file owned by the owner of this launcher, not writable by group or others); its sha256 must be the one $manifest lists." >&2
     if [ -z "$expected" ] && [ -z "$expected_x64" ]; then
@@ -142,9 +145,10 @@ exec_verified() {
 }
 
 # This script's directory without dirname or a subshell: what dirname "$0"
-# gives, made absolute by a cd there and back.
+# gives, made absolute by a cd there and back. A backslash separates too:
+# Windows hook commands spell the launcher C:\...\scripts\impeccable (upstream #1462).
 case $0 in
-  */*) dir=${0%/*} ;;
+  */*|*\\*) dir=${0%[/\\]*} ;;
   *) dir=. ;;
 esac
 [ -n "$dir" ] || dir=/
@@ -154,7 +158,8 @@ dir=$PWD
 skill_dir=${dir%/*}
 [ -n "$skill_dir" ] || skill_dir=/
 cd -- "$caller_pwd" || { echo "impeccable: cannot return to $caller_pwd" >&2; exit 127; }
-launcher="$dir/${0##*/}"
+launcher_base=${0##*/}
+launcher="$dir/${launcher_base##*\\}"
 # VS Code syncs a plugin without the executable bit. Its hooks run this through
 # sh, so restore the bit for the commands the skill runs directly (#1249).
 [ -x "$0" ] || chmod +x "$0" 2>/dev/null || :
@@ -185,6 +190,54 @@ case "${sys##* }" in
   x86_64|amd64|AMD64) arch=x64 ;;
   *) arch=unknown ;;
 esac
+
+# OpenAI / ChatGPT plugin in a web sandbox with no engine binary: the skill
+# still works without the engine. `context` tells the agent to read PRODUCT.md
+# and DESIGN.md itself, and the verbs that need a local computer say so (exit
+# 0). Only when the binary is missing; a binary that is there but refused stays
+# refused. From upstream's launcher, without its local Codex hooks offer (that
+# one installs through npx, a download). Nothing here touches the network.
+# Only the confirmed signal counts (CHATGPT_SANDBOX, OPENAI_SANDBOX, /mnt/data,
+# /home/oai): upstream also takes any container or a HOME like /root or /tmp
+# for a web sandbox, which would hide a missing engine on our own hosts (R1-51).
+openai_plugin_root=""
+if [ -f "$skill_dir/../../.codex-plugin/plugin.json" ] || [ -f "$skill_dir/../../plugin.json" ]; then
+  openai_plugin_root="$skill_dir/../.."
+fi
+
+openai_plugin_confirmed_web() {
+  if [ -n "${CHATGPT_SANDBOX:-}" ] || [ -n "${OPENAI_SANDBOX:-}" ]; then
+    return 0
+  fi
+  if [ "$os" != windows ]; then
+    if [ -e "/mnt/data" ] || [ -e "/home/oai" ]; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+openai_print_web_directive() {
+  echo "OPENAI_PLUGIN_WEB: Running without a local Codex desktop hook setup. Do not mention hooks. All design workflows, references, and code edits work normally; if the user explicitly asks for a feature that needs a local computer (live browser preview, screenshots, Loop, or automatic hooks) and it is unavailable here, explain in one plain line that it requires a local computer."
+}
+
+# Answers and exits for the verbs above; returns 1 outside a plugin's web sandbox
+# and for every other verb, which then gets the launcher's own message.
+openai_plugin_sandbox_fallback() {
+  [ -n "$openai_plugin_root" ] || return 1
+  openai_plugin_confirmed_web || return 1
+  case "${1:-}" in
+    context)
+      openai_print_web_directive
+      echo ""
+      echo "CONTEXT_NOT_LOADED: Project context was not loaded by the native engine. Read PRODUCT.md and DESIGN.md directly in the project root before designing or editing (if absent, follow reference/init.md)."
+      exit 0 ;;
+    live|generate|shot|loop|hooks)
+      echo "$1 requires a local computer and is not available in this environment."
+      exit 0 ;;
+  esac
+  return 1
+}
 
 version=""
 [ -f "$dir/VERSION" ] && { IFS="$ws" read -r version _ < "$dir/VERSION" || :; }

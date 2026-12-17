@@ -283,7 +283,8 @@ export function readSourceFiles(rootDir) {
   }
 
   // Provider payloads beside the skill: the dirs provider configs declare
-  // as pluginPayload.source (skill/hermes-plugin/), emitted verbatim.
+  // as pluginPayload.source (skill/hermes-plugin/, skill/pi-extension/),
+  // emitted verbatim.
   const payloads = {};
   for (const source of new Set(Object.values(PROVIDERS).map(c => c.pluginPayload?.source).filter(Boolean))) {
     const dir = path.join(skillDir, source);
@@ -527,7 +528,7 @@ export const PROVIDER_PLACEHOLDERS = {
     model: 'the model',
     config_file: 'AGENTS.md',
     ask_instruction: 'Ask the user directly to clarify what you cannot infer.',
-    command_prefix: '/'
+    command_prefix: '/skill:'
   },
   'omp': {
     model: 'the model',
@@ -553,6 +554,14 @@ export const PROVIDER_PLACEHOLDERS = {
     ask_instruction: 'Ask the user directly to clarify what you cannot infer.',
     command_prefix: '/'
   },
+  'muse': {
+    // Muse reads ~/AGENTS.md for operating instructions and has no
+    // vendor-fixed assistant name in user-facing copy.
+    model: 'the model',
+    config_file: 'AGENTS.md',
+    ask_instruction: 'Ask the user directly to clarify what you cannot infer.',
+    command_prefix: '/'
+  },
   veto: {
     model: 'the selected model',
     config_file: '~/.veto/config.json',
@@ -563,12 +572,6 @@ export const PROVIDER_PLACEHOLDERS = {
     model: 'Mistral',
     config_file: 'AGENTS.md',
     ask_instruction: 'Ask the user directly to clarify what you cannot infer.',
-    command_prefix: '/'
-  },
-  'grok': {
-    model: 'Grok',
-    config_file: 'AGENTS.md',
-    ask_instruction: 'Ask with the AskUserQuestion tool and wait for the answer before continuing.',
     command_prefix: '/'
   },
   'antigravity': {
@@ -605,9 +608,9 @@ export const PROVIDER_BLOCK_TAGS = new Set([
   'dsh',
   'gemini',
   'github',
-  'grok',
   'hermes',
   'kiro',
+  'muse',
   'opencode',
   'pi',
   'omp',

@@ -139,11 +139,48 @@ remove_text $f 'if OEG_DOWNLOADS_DISABLED {' 2
 expect_red "bundle.rs: second download guard removed" "download block in bundle.rs"
 restore $f
 
-for m in loop_install loop_connect; do
+for m in loop_install loop_connect loop_listen loop_signin designer designer_hook; do
   : >"crates/cli/src/$m.rs"
-  expect_red "$m.rs is back" "the Loop modules are back"
+  expect_red "$m.rs is back" "the Loop module $m.rs is back"
   rm -f "crates/cli/src/$m.rs"
 done
+
+f=crates/context/src/font_fetch.rs
+backup $f
+remove_text $f 'if OEG_GOOGLE_FONTS_DISABLED' 2
+expect_red "font_fetch.rs: fetch guard removed" "font-fetch reaches Google Fonts"
+restore $f
+
+# the prototype upload gate without its return (R1-26)
+f=crates/cli/src/router.rs
+backup $f
+awk 'skip { skip = 0; next } { print } $0 == "            if impeccable_account::OEG_ACCOUNT_DISABLED {" { skip = 1 }' $f >$f.selftest-new
+cat $f.selftest-new >$f && rm -f $f.selftest-new
+expect_red "router.rs: return None removed from the upload gate" "the prototype upload gate does not return"
+restore $f
+
+# the two timespecs of utimensat swapped: the start stamp would land in the atime (R1-47)
+f=crates/mcp/src/browser.rs
+backup $f
+awk '/tv_nsec: libc::UTIME_OMIT/ && !held { held = $0; next } { print } held != "" && /tv_nsec: now.subsec_nanos\(\)/ { print held; held = "" }' $f >$f.selftest-new
+cat $f.selftest-new >$f && rm -f $f.selftest-new
+expect_red "browser.rs: utimensat times swapped" "'tv_nsec: libc::UTIME_OMIT' is not before 'tv_nsec: now.subsec_nanos()'"
+restore $f
+
+# each of the two PATH probe gates (the probe itself and the cached answer, R1-08)
+for n in 1 2; do
+  f=crates/cli/src/engine_cleanup.rs
+  backup $f
+  remove_text $f 'if OEG_PATH_PROBE_DISABLED {' $n
+  expect_red "engine_cleanup.rs: PATH probe gate $n removed" "a PATH binary is probed"
+  restore $f
+done
+
+f=crates/cli/src/router.rs
+backup $f
+remove_text $f 'saved.filter(|_| !impeccable_account::OEG_ACCOUNT_DISABLED)' 2
+expect_red "router.rs: audit upload filter removed" "a saved critique or audit is uploaded"
+restore $f
 
 f=crates/cli/Cargo.toml
 backup $f
@@ -156,7 +193,7 @@ expect_red "launcher-download test is back" "launcher-download.test.mjs (upstrea
 rm -f tests/launcher-download.test.mjs
 
 # launcher copies: too few found, or one of them drifts from skill/scripts
-copies=$(find . -type f -path '*/skills/impeccable/scripts/impeccable' | sort)
+copies=$(find . -type f -path '*skills/impeccable/scripts/impeccable' | sort)
 mkdir "$tmp/.moved"
 n=0
 for c in $copies; do
@@ -230,6 +267,18 @@ for name in impeccable impeccable.cmd; do
   for c in $copies skill/scripts/impeccable; do restore "$(dirname "$c")/$name"; done
 done
 # plugin/ is a copy as well; skill/scripts is not under */skills/, handled above
+# named exceptions of f): another line in a file with an exception still fires,
+# and an exception whose text is gone fails as stale
+f=crates/account/src/world.rs
+backup $f
+append_line $f 'const W: &str = "https://impeccable.style/api/roll";'
+expect_red "world.rs: a new impeccable.style line next to the exception" "impeccable.style or releases/download in the source"
+restore $f
+f=crates/account/src/journeys.rs
+backup $f
+remove_text $f 'Email support@impeccable.style to sort it out.'
+expect_red "journeys.rs: stale exception" "stale exception in check f"
+restore $f
 # negative controls: a comment and a #[cfg(test)] module must not trigger f)
 f=crates/cli/src/router.rs
 backup $f

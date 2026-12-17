@@ -544,8 +544,8 @@ function validateClaudeCodeDescription(rootDir) {
 function validateBatchLineEndings(rootDir, distDir, { syncRootOutputs }) {
   const dirs = [distDir];
   if (syncRootOutputs) {
-    for (const { configDir } of Object.values(PROVIDERS)) {
-      dirs.push(path.join(rootDir, configDir, 'skills', 'impeccable'));
+    for (const { configDir, skillsDirName = 'skills' } of Object.values(PROVIDERS)) {
+      dirs.push(path.join(rootDir, configDir, skillsDirName, 'impeccable'));
     }
     dirs.push(path.join(rootDir, 'plugin'), path.join(rootDir, 'cursor-plugin'));
   }
@@ -610,10 +610,11 @@ function syncRootHookManifests(rootDir) {
     const manifest = hooksJsonFor(config.emitHooks, { configDir: config.configDir });
     if (!manifest) continue;
     const rel = config.hooksManifestRel || path.join('hooks', 'hooks.json');
-    const dest = path.join(rootDir, config.configDir, rel);
+    const dir = config.hooksManifestDir || config.configDir;
+    const dest = path.join(rootDir, dir, rel);
     fs.mkdirSync(path.dirname(dest), { recursive: true });
     fs.writeFileSync(dest, JSON.stringify(manifest, null, 2) + '\n');
-    synced.push(path.join(config.configDir, rel).split(path.sep).join('/'));
+    synced.push(path.join(dir, rel).split(path.sep).join('/'));
   }
   return synced;
 }
@@ -655,8 +656,8 @@ async function stageEngineBinaries(rootDir, distDir) {
     return;
   }
   let copies = 0;
-  for (const { provider, configDir } of Object.values(PROVIDERS)) {
-    const scriptsDir = path.join(distDir, provider, configDir, 'skills', 'impeccable', 'scripts');
+  for (const { provider, configDir, skillsDirName = 'skills' } of Object.values(PROVIDERS)) {
+    const scriptsDir = path.join(distDir, provider, configDir, skillsDirName, 'impeccable', 'scripts');
     if (!fs.existsSync(scriptsDir)) continue;
     for (const target of present) {
       const src = path.join(binRoot, target, binaryName(target));
@@ -718,6 +719,18 @@ function assembleUniversal(distDir) {
     }
   }
 
+  // A hook manifest the harness reads from outside its configDir
+  // (Antigravity: `.agents/hooks.json`) is copied on its own, after every
+  // provider dir, so it lands where the harness looks.
+  for (const { provider, hooksManifestDir, hooksManifestRel } of providerConfigs) {
+    if (!hooksManifestDir || !hooksManifestRel) continue;
+    const src = path.join(distDir, provider, hooksManifestDir, hooksManifestRel);
+    if (!fs.existsSync(src)) continue;
+    const dest = path.join(universalDir, hooksManifestDir, hooksManifestRel);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.copyFileSync(src, dest);
+  }
+
   // Add a visible README so macOS users don't see an empty folder
   // (all provider dirs are dotfiles, hidden by default in Finder)
   fs.writeFileSync(path.join(universalDir, 'README.txt'),
@@ -726,16 +739,15 @@ https://impeccable.style
 
 This folder contains skills for all supported tools:
 
-  .cursor/    -> Cursor
+  .cursor/    -> Grok Build
   .claude/    -> Claude Code
   .devin/     -> Devin
   .dsh/       -> DeepSeek Harness
   .gemini/    -> Gemini CLI
   .codex/     -> Codex custom agents (Codex skills use .agents/)
-  .agents/    -> Codex CLI
+  .agents/    -> Codex CLI (and hooks.json, the Antigravity design hook)
   .agent/     -> Antigravity
   .github/    -> GitHub Copilot
-  .grok/      -> Grok Build
   .hermes/    -> Hermes Agent
   .kiro/      -> Kiro
   .opencode/  -> OpenCode
@@ -747,6 +759,7 @@ This folder contains skills for all supported tools:
   .vibe/      -> Mistral Vibe
   .veto/      -> Veto model-routing harness
   .qoder/     -> Qoder
+  workspace/custom-skills/ -> Muse (copy workspace/ into your Muse home)
 
 To install, copy the relevant folder(s) into your project root.
 For Codex, repo and user skill installs come from .agents/skills.
@@ -809,9 +822,9 @@ async function build() {
     // consumes that layout; keep generated Codex bundles under dist/ only.
     const syncConfigs = Object.values(PROVIDERS).filter(({ configDir }) => configDir !== '.codex');
 
-    for (const { provider, configDir } of syncConfigs) {
-      const skillsSrc = path.join(DIST_DIR, provider, configDir, 'skills');
-      const skillsDest = path.join(ROOT_DIR, configDir, 'skills');
+    for (const { provider, configDir, skillsDirName = 'skills' } of syncConfigs) {
+      const skillsSrc = path.join(DIST_DIR, provider, configDir, skillsDirName);
+      const skillsDest = path.join(ROOT_DIR, configDir, skillsDirName);
 
       if (fs.existsSync(skillsSrc)) {
         // Preserve legacy per-project script artifacts (e.g. live-mode config.json)
@@ -868,11 +881,74 @@ async function build() {
       'critique', 'delight', 'distill', 'harden', 'layout', 'optimize',
       'overdrive', 'polish', 'quieter', 'shape', 'typeset',
     ];
-    for (const { configDir } of syncConfigs) {
+    for (const { configDir, skillsDirName = 'skills' } of syncConfigs) {
       for (const name of deprecatedLocalSkills) {
-        const p = path.join(ROOT_DIR, configDir, 'skills', name);
+        const p = path.join(ROOT_DIR, configDir, skillsDirName, name);
         if (fs.existsSync(p)) fs.rmSync(p, { recursive: true, force: true });
       }
+    }
+
+    // Remove retired generated Impeccable files from retired root harness directories
+    // without touching any custom developer files, pruning parent dirs only when empty.
+    const removeIfEmptyDir = (dirPath) => {
+      try {
+        if (fs.lstatSync(dirPath).isDirectory() && fs.readdirSync(dirPath).length === 0) {
+          fs.rmdirSync(dirPath);
+        }
+      } catch {}
+    };
+    const isRealDir = (dirPath) => {
+      try {
+        const st = fs.lstatSync(dirPath);
+        return st.isDirectory() && !st.isSymbolicLink();
+      } catch {
+        return false;
+      }
+    };
+    for (const retiredDir of ['.grok']) {
+      const retiredPath = path.join(ROOT_DIR, retiredDir);
+      if (!isRealDir(retiredPath)) continue;
+      const skillsDir = path.join(retiredPath, 'skills');
+      if (isRealDir(skillsDir)) {
+        for (const name of ['impeccable', ...deprecatedLocalSkills]) {
+          const skillPath = path.join(skillsDir, name);
+          try {
+            const st = fs.lstatSync(skillPath);
+            if (st.isSymbolicLink()) fs.unlinkSync(skillPath);
+            else if (st.isDirectory()) fs.rmSync(skillPath, { recursive: true, force: true });
+          } catch {}
+        }
+        for (const entry of fs.readdirSync(skillsDir, { withFileTypes: true })) {
+          if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+          const skillMd = path.join(skillsDir, entry.name, 'SKILL.md');
+          try {
+            const st = fs.lstatSync(skillMd);
+            if (st.isFile() && !st.isSymbolicLink() && fs.readFileSync(skillMd, 'utf8').includes('<!-- impeccable-pinned-skill -->')) {
+              fs.rmSync(path.join(skillsDir, entry.name), { recursive: true, force: true });
+            }
+          } catch {}
+        }
+        removeIfEmptyDir(skillsDir);
+      }
+      const agentsDir = path.join(retiredPath, 'agents');
+      if (isRealDir(agentsDir)) {
+        for (const entry of fs.readdirSync(agentsDir, { withFileTypes: true })) {
+          if (entry.isFile() && !entry.isSymbolicLink() && entry.name.startsWith('impeccable-') && entry.name.endsWith('.md')) {
+            fs.rmSync(path.join(agentsDir, entry.name), { force: true });
+          }
+        }
+        removeIfEmptyDir(agentsDir);
+      }
+      const hooksDir = path.join(retiredPath, 'hooks');
+      if (isRealDir(hooksDir)) {
+        const hookFile = path.join(hooksDir, 'impeccable.json');
+        try {
+          const st = fs.lstatSync(hookFile);
+          if (st.isFile() && !st.isSymbolicLink()) fs.rmSync(hookFile, { force: true });
+        } catch {}
+        removeIfEmptyDir(hooksDir);
+      }
+      removeIfEmptyDir(retiredPath);
     }
 
     console.log(`📋 Synced skills to: ${syncConfigs.map(p => p.configDir).join(', ')}`);
@@ -880,24 +956,19 @@ async function build() {
     // Build the shared plugin subtree at ./plugin/.
     // Claude Code marketplace is configured with `source: "./plugin"`, so the
     // plugin cache only copies this slim directory (~0.3 MB) instead of the
-    // entire monorepo. Grok Build installs the same subtree via
-    // `grok plugin install pbakaus/impeccable#plugin --trust` (or the
-    // marketplace source). The harness dirs above stay where they are because
+    // entire monorepo. The harness dirs above stay where they are because
     // `npx skills add pbakaus/impeccable` reads them from the GitHub repo.
     const pluginRoot = path.join(ROOT_DIR, 'plugin');
     const pluginManifestDir = path.join(pluginRoot, '.claude-plugin');
-    const grokPluginManifestDir = path.join(pluginRoot, '.grok-plugin');
     const pluginSkillsDir = path.join(pluginRoot, 'skills');
     const pluginAgentsDir = path.join(pluginRoot, 'agents');
     const pluginHooksDir = path.join(pluginRoot, 'hooks');
     if (fs.existsSync(pluginManifestDir)) fs.rmSync(pluginManifestDir, { recursive: true });
-    if (fs.existsSync(grokPluginManifestDir)) fs.rmSync(grokPluginManifestDir, { recursive: true });
     if (fs.existsSync(pluginSkillsDir)) fs.rmSync(pluginSkillsDir, { recursive: true });
     if (fs.existsSync(pluginAgentsDir)) fs.rmSync(pluginAgentsDir, { recursive: true });
     if (fs.existsSync(pluginHooksDir)) fs.rmSync(pluginHooksDir, { recursive: true });
-    // Clean up the short-lived mixed-provider subtree from early OpenAI plugin
-    // development. The canonical Codex preview now lives in dist/openai/.
-    for (const staleRel of ['.codex-plugin', 'assets']) {
+    // Clean up retired plugin subtrees (early OpenAI preview, retired Grok Build TUI).
+    for (const staleRel of ['.codex-plugin', '.grok-plugin', 'assets']) {
       const stalePath = path.join(pluginRoot, staleRel);
       if (fs.existsSync(stalePath)) fs.rmSync(stalePath, { recursive: true });
     }
@@ -920,26 +991,6 @@ async function build() {
     fs.writeFileSync(
       path.join(pluginManifestDir, 'plugin.json'),
       JSON.stringify(pluginManifest, null, 2) + '\n',
-    );
-
-    // Native Grok plugin manifest. Grok also reads `.claude-plugin/`; dual
-    // manifests keep both marketplaces and `grok plugin validate` happy when
-    // Claude compat is disabled.
-    // https://docs.x.ai/build/features/skills-plugins-marketplaces
-    const grokPluginManifest = {
-      name: pluginManifest.name,
-      version: pluginManifest.version,
-      description: pluginManifest.description,
-      author: pluginManifest.author,
-      homepage: pluginManifest.homepage,
-      repository: pluginManifest.repository,
-      license: pluginManifest.license || 'MIT',
-      keywords: ['design', 'frontend', 'ui', 'ux', 'skills', 'hooks'],
-    };
-    fs.mkdirSync(grokPluginManifestDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(grokPluginManifestDir, 'plugin.json'),
-      JSON.stringify(grokPluginManifest, null, 2) + '\n',
     );
 
     const claudeSkillsSrc = path.join(DIST_DIR, 'claude-code', '.claude', 'skills', 'impeccable');
@@ -967,9 +1018,8 @@ async function build() {
       }
     }
 
-    // Ship the design detector as a plugin-packaged hook. Claude Code and
-    // Grok Build both auto-discover `hooks/hooks.json` at the plugin root
-    // (Grok aliases CLAUDE_PLUGIN_ROOT → GROK_PLUGIN_ROOT), so marketplace /
+    // Ship the design detector as a plugin-packaged hook. Claude Code
+    // auto-discovers `hooks/hooks.json` at the plugin root, so marketplace /
     // plugin-install users get PostToolUse + Stop without merging into project
     // settings (that path remains the CLI's job for project-scoped installs).
     fs.mkdirSync(pluginHooksDir, { recursive: true });
@@ -978,7 +1028,7 @@ async function build() {
       JSON.stringify(buildClaudePluginHooksManifest(), null, 2) + '\n',
     );
 
-    console.log('📦 Built Claude Code / Grok Build plugin subtree at ./plugin/');
+    console.log('📦 Built Claude Code plugin subtree at ./plugin/');
   } else {
     console.log('📋 Skipped root harness and plugin sync (--skip-root-sync)');
   }
@@ -986,7 +1036,10 @@ async function build() {
   // The public OpenAI plugin is a Codex artifact, not a copy of the tracked
   // Claude marketplace subtree. Build it on every source-first build so the
   // upload ZIP and local preview directory cannot drift behind provider output.
-  const openAiPluginRoot = stageOpenAIPlugin(ROOT_DIR, DIST_DIR);
+  const impeccableSkill = skills.find(s => s.name === 'impeccable');
+  const routerMatches = impeccableSkill?.body?.match(/^\| `[^`]+` \|/gm);
+  const commandCount = routerMatches ? routerMatches.length : undefined;
+  const openAiPluginRoot = stageOpenAIPlugin(ROOT_DIR, DIST_DIR, { commandCount });
   await createProviderZip(openAiPluginRoot, DIST_DIR, 'openai-plugin');
 
   const cursorPluginRoot = stageCursorPlugin(ROOT_DIR, DIST_DIR);

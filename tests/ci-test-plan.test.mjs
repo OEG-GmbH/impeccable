@@ -49,6 +49,12 @@ describe('ci-test-plan', () => {
     });
   }
 
+  for (const file of ['.cargo/config.toml', 'scripts/ci-rust-packages.mjs', 'scripts/lib/rust-test-selection.mjs', 'tests/ci-rust-packages.test.mjs']) {
+    it(`runs the Rust gates when ${file} changes`, () => {
+      assert.equal(runPlan({ GITHUB_EVENT_NAME: 'pull_request', CI_CHANGED_FILES: file }).rust, 'true');
+    });
+  }
+
   it('routes extension changes to detector tests only', () => {
     const outputs = runPlan({
       GITHUB_EVENT_NAME: 'pull_request',
@@ -134,6 +140,74 @@ describe('ci-test-plan', () => {
     assert.equal(outputs.framework, 'true');
   });
 
+  it('checks macOS-only Rust targets and designer/loop_connect tests in CI', () => {
+    const workflow = readFileSync('.github/workflows/ci.yml', 'utf-8');
+    const job = workflow.split('\n  rust-macos:')[1].split('\n  launcher-windows:')[0];
+    assert.match(job, /runs-on:\s*macos-15/);
+    assert.match(job, /if:\s*needs\.changes\.outputs\.rust == 'true'/);
+    assert.match(job, /cargo check --workspace --all-targets/);
+    assert.match(job, /cargo test -p impeccable --lib designer::/);
+    assert.match(job, /cargo test -p impeccable --lib loop_connect::/);
+    assert.match(job, /cargo test -p impeccable --test designer --test loop_connect/);
+  });
+
+  it('keeps skill reference prose on core without Rust or oracle', () => {
+    const outputs = runPlan({
+      GITHUB_EVENT_NAME: 'pull_request',
+      CI_CHANGED_FILES: 'skill/reference/audit.md',
+    });
+
+    assert.equal(outputs.core, 'true');
+    assert.equal(outputs.rust, 'false');
+    assert.equal(outputs.oracle, 'false');
+  });
+
+  for (const file of ['skill/reference/ios.md', 'skill/reference/android.md']) {
+    it(`keeps native reference ${file} on oracle without Rust`, () => {
+      const outputs = runPlan({ GITHUB_EVENT_NAME: 'pull_request', CI_CHANGED_FILES: file });
+
+      assert.equal(outputs.oracle, 'true');
+      assert.equal(outputs.rust, 'false');
+    });
+  }
+
+  it('keeps skill browser scripts on oracle', () => {
+    const outputs = runPlan({
+      GITHUB_EVENT_NAME: 'pull_request',
+      CI_CHANGED_FILES: 'skill/scripts/live-browser.js',
+    });
+
+    assert.equal(outputs.oracle, 'true');
+  });
+
+  for (const file of [
+    'tests/oracle/DELTAS.md',
+    'tests/oracle/README.md',
+    'tests/oracle/cases/context.mjs',
+    'tests/oracle/run.mjs',
+    'tests/oracle/golden/context-default.json',
+  ]) {
+    it(`runs oracle without Rust for ${file}`, () => {
+      const outputs = runPlan({ GITHUB_EVENT_NAME: 'pull_request', CI_CHANGED_FILES: file });
+
+      assert.equal(outputs.oracle, 'true');
+      assert.equal(outputs.rust, 'false');
+    });
+  }
+
+  for (const file of [
+    'tests/oracle/vectors/sample.json',
+    'tests/oracle/golden/detect-fixture-json-sample.json',
+    'tests/oracle/golden/detect-config-page-no-config.json',
+    'tests/oracle/workspaces/detect-config/index.html',
+  ]) {
+    it(`runs Rust and oracle for ${file}`, () => {
+      const outputs = runPlan({ GITHUB_EVENT_NAME: 'pull_request', CI_CHANGED_FILES: file });
+
+      assert.equal(outputs.rust, 'true');
+      assert.equal(outputs.oracle, 'true');
+    });
+  }
 });
 
 function runPlan(env) {

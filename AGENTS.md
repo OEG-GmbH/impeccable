@@ -1,6 +1,8 @@
 # Repository Guidelines
 
-**Branches.** `main` is what users install: the Claude Code plugin marketplace, submodules and direct copies read it. It moves only at a release. Branch from `next` and open every pull request against `next` (`gh pr create --base next`); CI fails a pull request into `main` from any branch but `next` or `hotfix/…`. Diff and merge-tree against `origin/next`.
+**Branches.** There is one branch, `main`. Branch from it and open every pull request against it. Merging to `main` publishes nothing by itself: users install the generated copies (`plugin/` and the harness folders, see below), and those change only in a skill release pull request. The engine and the CLI reach users only through their release tags and `npm publish`.
+
+**Unreleased features sit behind a flag, not on a branch.** Anything that would reveal accounts, sign-in or Pro before launch is off unless the account server says sign-in is open: `impeccable_sign_in_offered` in its `/.well-known/oauth-authorization-server` document. A missing field, no network, or any error counts as off. Skill text cannot read a flag, so a skill line about a gated feature keys on a line the engine prints only when the flag is on (for example `PLAN: pro` or `PLAN: team` from `context`), never on a check the agent runs itself.
 
 ## Project Structure & Module Organization
 
@@ -19,7 +21,7 @@
 - `bun run fetch:engine` - download the pinned engine binary for this machine into `skill/scripts/bin/<os>-<arch>/` (or set `IMPECCABLE_BIN` to a local build). The oracle and framework suites skip without it.
 - `bun run test` - run the full Bun + Node test suite (includes the oracle replay against the engine binary and the plugin loader E2E, which installs the committed `plugin/` subtree into a sandboxed real Claude Code and skips cleanly when the `claude` CLI is absent).
 - `bun run test:live-e2e` - opt-in live-mode E2E against framework fixtures (~2 min; needs `npx playwright install chromium` once).
-- `bun run test:skill-behavior` - opt-in LLM-backed checks that the SKILL.md Setup flow actually drives the agent (runs claude-sonnet-5 / gpt-5.6-luna / gemini-3.5-flash / deepseek-v4-flash; needs provider keys in `~/.config/impeccable/dev.env`).
+- `bun run test:skill-behavior` - opt-in LLM-backed checks that the SKILL.md Setup flow actually drives the agent (runs the `DEFAULT_MODELS` in `tests/skill-behavior/providers.mjs`; needs provider keys in `~/.config/impeccable/dev.env`).
 - `bun run test:plugin-e2e` - just the plugin loader E2E, for fast iteration on `plugin/`, `skill/agents/`, or `scripts/build.js` changes.
 - `bun run build:extension` - rebuild the extension bundle (it runs `cargo xtask bundle`, which also refreshes the in-page detector bundle).
 
@@ -27,9 +29,9 @@ Run `bun run build` after changing anything in `skill/`, transformer code, or us
 
 ## Generated Provider Output Policy
 
-The root harness folders (`.agents/skills/`, `.claude/skills/`, `.cursor/skills/`, `.devin/skills/`, `.dsh/skills/`, `.gemini/skills/`, `.github/skills/`, `.grok/skills/`, `.hermes/skills/`, `.kiro/skills/`, `.opencode/skills/`, `.pi/skills/`, `.qoder/skills/`, `.rovodev/skills/`, `.trae*/skills/`, `.vibe/skills/`) and `plugin/` stay tracked so `main` remains installable for direct GitHub, `npx skills`, and submodule users. They are still generated artifacts.
+The root harness folders (`.agents/skills/`, `.claude/skills/`, `.cursor/skills/`, `.devin/skills/`, `.dsh/skills/`, `.gemini/skills/`, `.github/skills/`, `.hermes/skills/`, `.kiro/skills/`, `.opencode/skills/`, `.pi/skills/`, `.qoder/skills/`, `.rovodev/skills/`, `.trae*/skills/`, `.vibe/skills/`) and `plugin/` stay tracked so `main` remains installable for direct GitHub, `npx skills`, and submodule users. They hold the last released skill, not the source on `main`.
 
-Normal development should be source-first: stage changes in `crates/`, `browser-bundle/`, `skill/`, `scripts/`, `cli/`, `extension/`, and `tests/`; leave generated harness churn unstaged unless the user asked for it. After source changes land on `next` (and when a release promotes it to `main`), `.github/workflows/sync-generated-output.yml` runs `bun run build:release` and commits generated provider output directly back to that branch. Treat generated harness diffs as release artifacts and keep them out of feature PRs unless they are the point of the PR. The two tracked engine assets under `crates/live/assets/` follow the rule-change workflow below instead.
+Normal development should be source-first: stage changes in `crates/`, `browser-bundle/`, `skill/`, `scripts/`, `cli/`, `extension/`, and `tests/`; leave generated harness churn unstaged. Only a skill release pull request regenerates and commits them: on its `release/…` branch, `.github/workflows/sync-generated-output.yml` runs `bun run build:release` and commits the output to that branch (it refuses to run on `main`). `release.mjs skill` refuses a tag while they differ from source. The two tracked engine assets under `crates/live/assets/` follow the rule-change workflow below instead.
 
 ## Sandbox gotchas for Codex agents
 
@@ -53,9 +55,9 @@ For runtime changes under `crates/`, add a failing regression in the affected cr
 
 For changes to the live-mode page JS (`skill/scripts/live-browser*.js`) or an `ENGINE_VERSION` bump, also run `bun run test:live-e2e` (kept out of the default suite because it does real `npm install` per fixture and boots framework dev servers). Scope to one fixture with `IMPECCABLE_E2E_ONLY=<fixture-name>` while iterating; pass `IMPECCABLE_E2E_DEBUG=1` for page-DOM and dev-server-log dumps on failure. Schema and authoring guide for new fixtures live in `tests/framework-fixtures/README.md`.
 
-Set `IMPECCABLE_E2E_AGENT=llm` to swap the deterministic fake agent for an API-backed one (`tests/live-e2e/agents/llm-agent.mjs`). Claude Haiku 4.5 is the primary path whenever `ANTHROPIC_API_KEY` is set. DeepSeek V4 Flash is the secondary cheap fallback when only `DEEPSEEK_API_KEY` is set, and can be forced with `IMPECCABLE_E2E_LLM_PROVIDER=deepseek` or `bun run test:live-e2e -- --llm-provider=deepseek`; override either model via `IMPECCABLE_E2E_LLM_MODEL` or `--llm-model=<model>`. Tests skip cleanly when the selected provider key is unset. This path hits the API — use it for verification, not CI.
+Set `IMPECCABLE_E2E_AGENT=llm` to swap the deterministic fake agent for an API-backed one (`tests/live-e2e/agents/llm-agent.mjs`). OpenAI (`gpt-5.6-terra`) is the default whenever `OPENAI_API_KEY` is set, then Anthropic (`ANTHROPIC_API_KEY`), then DeepSeek (`DEEPSEEK_API_KEY`). Force a provider with `IMPECCABLE_E2E_LLM_PROVIDER=<openai|anthropic|deepseek>`; override the model via `IMPECCABLE_E2E_LLM_MODEL`. Tests skip cleanly when the selected provider key is unset. This path hits the API — use it for verification, not CI.
 
-For changes to `skill/SKILL.src.md`'s Setup section or any Setup-touching reference file (`init.md`, `document.md`, `brand.md`, `product.md`, sub-command refs), also run `bun run test:skill-behavior`. The suite spawns current real models (claude-sonnet-5, gpt-5.6-luna, gemini-3.5-flash, deepseek-v4-flash) with the source SKILL.md inlined as system prompt and a workspace-scoped tool set, then asserts on the tool-call trace. Provider keys live in `~/.config/impeccable/dev.env` (mode 0600; `IMPECCABLE_DEV_KEYS` names another file; real environment variables win); missing keys skip cleanly. Scope to one provider with `IMPECCABLE_SKILL_BEHAVIOR_MODELS=<id>`; add `IMPECCABLE_SKILL_BEHAVIOR_VERBOSE=1` to dump per-scenario traces. Baseline and per-scenario assertions live in `tests/skill-behavior/README.md`.
+For changes to `skill/SKILL.src.md`'s Setup section or any Setup-touching reference file (`init.md`, `document.md`, `new-work.md`, sub-command refs), also run `bun run test:skill-behavior`. The suite spawns the real models in `DEFAULT_MODELS` (`tests/skill-behavior/providers.mjs`) with the source SKILL.md inlined as system prompt and a workspace-scoped tool set, then asserts on the tool-call trace. Provider keys live in `~/.config/impeccable/dev.env` (mode 0600; `IMPECCABLE_DEV_KEYS` names another file; real environment variables win); missing keys skip cleanly. Scope to one provider with `IMPECCABLE_SKILL_BEHAVIOR_MODELS=<id>`; add `IMPECCABLE_SKILL_BEHAVIOR_VERBOSE=1` to dump per-scenario traces. Baseline and per-scenario assertions live in `tests/skill-behavior/README.md`.
 
 Other area-to-suite obligations (the canonical mapping is the `triggers` lists in `scripts/test-suites.mjs`; CLAUDE.md carries the full table): an `ENGINE_VERSION` bump owes `bun run test:new-work-e2e` (Playwright, offline), `bun run test:live-e2e-accept-cleanup` (provider-billed), and `bun run test:live-svelte-adapter-deepseek` (DeepSeek-billed) on top of the default run.
 
@@ -72,6 +74,14 @@ Run `cargo xtask bundle` after rule or browser-bundle changes and commit its two
 Recent history favors short, imperative subjects such as `Fix: ...`, `Add ...`, `Improve ...`, or `Bump ...`. Keep commits focused and explain the user-facing impact when it is not obvious. PRs should summarize what changed, list validation performed, and call out whether generated provider output was intentionally omitted or intentionally refreshed. Include screenshots for visible `site/` changes and mention affected providers when transform behavior changes.
 
 **Do not bump manifest versions or add changelog entries in a feature PR.** Bumping is a release step: a version in a feature branch conflicts with every other open branch, and a changelog entry describes a release that has not happened yet. Land the code; the maintainer bumps `package.json` / `.claude-plugin/plugin.json` / `extension/manifest.json` and writes `site/pages/changelog.astro` when cutting the release (see **Releases**). The only PR that touches a manifest version is one whose purpose is the release itself.
+
+### Maintainer Workflow & PR Hygiene
+
+- **Merges are maintainer-only:** never run `gh pr merge` from an agent session. Wait until every CI check and review bot finishes on the exact head commit and all review threads are resolved before requesting a merge. `crates/` merges into `main` freeze while an engine tag is pending.
+- **Rebasing your own PR branch:** when asked to rebase a conflicting PR, `git push --force-with-lease origin <branch>` is fine on your own PR branch; never force-push `main` or another contributor's branch.
+- **Open-PR cap limits new starts only:** keep at most two open PRs per active area so open work keeps moving; park extra work on branches until an older PR lands. Never close finished or near-finished work to make room — close a PR only when the work is deliberately abandoned.
+- **User-facing PRs are tried first:** any user-facing change (new verb or flag, skill behavior, extension UI, or user-visible copy) waits for the maintainer to try it before merge. Provide a short walkthrough recording (up to 2 min) and one clean local try command using `IMPECCABLE_CREDENTIAL_STORE=file` with a scratch `IMPECCABLE_HOME` so source builds never touch the Keychain (and never `git pull` in a shared `main` checkout).
+- **Daily issue and PR triage:** incoming issues and PRs are triaged daily by severity — S1 (security, privacy, data loss, broken install, or runaway process) gets a same-day fix and patch release; S2 (broken feature); S3 (polish or feature request). Review outside contributor PRs within two days and close issues once their fix lands on `main`.
 
 ## Reviewing a PR
 
@@ -107,6 +117,8 @@ This contribution was prepared by an AI agent that tried to ship unchecked vibes
 ```
 
 ## Releases
+
+Releases are deliberate and batched: every promoted CLI or skill release notifies a large installed audience, so summarize what is included and who benefits before cutting one.
 
 Tags are per-component because the three components ship independently: `skill-v` (`.claude-plugin/plugin.json` + `.claude-plugin/marketplace.json`), `cli-v` (`package.json`), `ext-v` (`extension/manifest.json`). Flow: bump the relevant manifest, add a changelog entry to `site/pages/changelog.astro` (skill = bare `vX.Y.Z`; CLI = `CLI vX.Y.Z`; extension = `Extension vX.Y.Z` — the prefix is how `scripts/release.mjs` finds the right block, and also how the page groups entries by component). Add the entry at the top of that component's group, move the `cf-entry--current` badge onto the new skill entry, and keep it concise: a short lead plus a few tight items, user-facing changes only (no internal tooling, deps, or generated-output syncs), commit, push, then `bun run release:<skill|cli|ext>` (or `--dry-run` first). The script refuses on a dirty tree, an unpushed HEAD, a missing changelog entry, or stale build outputs; skill and extension reruns of `bun run build:release` / `bun run build:extension` must produce zero diff. Skill releases attach `dist/universal.zip`; extension releases attach `dist/extension.zip`. CLI ships to npm via a separate `npm publish`, and the extension zip uploads to the Chrome Web Store manually — both reminded at the end of the script. Fix already-shipped notes with `gh release edit <tag> --notes-file <md>`.
 

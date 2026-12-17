@@ -58,7 +58,13 @@ fn launchers_never_download_or_fall_back() {
 fn cmd_launcher_verifies_with_certutil_and_forwards_the_exit_code() {
     for dir in launcher_dirs() {
         let cmd = read(&format!("{dir}/impeccable.cmd"));
-        assert!(cmd.contains("certutil -hashfile"));
+        // Windows' certutil by full path: MSYS2 puts NSS's certutil first on PATH
+        // (upstream #2236), and cmd also looks in the working directory first.
+        assert!(cmd.contains(r#""%SystemRoot%\System32\certutil.exe" -hashfile"#));
+        assert!(
+            !cmd.lines().any(|line| line.trim_start().starts_with("certutil ")),
+            "certutil must not be resolved from PATH"
+        );
         assert!(cmd.contains(r#"set "manifest=%~dp0engine-checksums.txt""#));
         assert!(cmd.contains(r#"set "run=%~dp0bin\windows-%arch%\impeccable.exe""#));
         assert!(cmd.contains(r#"if /I "%PROCESSOR_ARCHITECTURE%"=="ARM64" set "arch=arm64""#));
