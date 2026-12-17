@@ -944,8 +944,9 @@ mod verb_tests {
         run(&["--help"], false);
         run(&["-y"], true);
         assert!(!launcher.exists());
+        // Fork (R1-07): the browser host is off, so a plain install writes no launcher either.
         run(&["-y"], false);
-        assert_eq!(launcher.exists(), cfg!(unix));
+        assert!(!launcher.exists());
         let _ = std::fs::remove_dir_all(&home);
     }
 }
