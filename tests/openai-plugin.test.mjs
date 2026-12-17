@@ -108,11 +108,13 @@ describe('OpenAI plugin staging', () => {
     fs.writeFileSync(path.join(scriptsDir, 'VERSION'), '9.9.9\n');
     fs.writeFileSync(path.join(scriptsDir, 'engine-checksums.txt'), '');
 
+    // Fork (R1-51): only the confirmed signal makes a web sandbox (here CHATGPT_SANDBOX).
     const sandboxEnv = {
       PATH: '/usr/bin:/bin',
       HOME: '/tmp',
       IMPECCABLE_HOME: path.join(root, 'empty-cache'),
       IMPECCABLE_DOWNLOAD_BASE: 'http://127.0.0.1:1',
+      CHATGPT_SANDBOX: '1',
     };
     const ctxRes = spawnSync('sh', [launcherDst, 'context'], { env: sandboxEnv, encoding: 'utf8' });
     assert.equal(ctxRes.status, 0, ctxRes.stderr);
@@ -126,6 +128,19 @@ describe('OpenAI plugin staging', () => {
       const res = spawnSync('sh', [launcherDst, verb], { env: sandboxEnv, encoding: 'utf8' });
       assert.equal(res.status, 0, `${verb}: ${res.stderr}`);
       assert.match(res.stdout, /requires a local computer/, verb);
+    }
+
+    // Fork (R1-51): a container, Kubernetes, Codespaces or a HOME like /root or /tmp is no web sandbox.
+    // There a missing engine stays the launcher's "not installed" stop (exit 3), never a quiet exit 0.
+    if (['/mnt/data', '/home/oai'].some((m) => fs.existsSync(m))) return;
+    const { CHATGPT_SANDBOX: _confirmed, ...unconfirmed } = sandboxEnv;
+    for (const extra of [{}, { container: 'docker' }, { KUBERNETES_SERVICE_HOST: '10.0.0.1' }, { CODESPACES: 'true' }, { HOME: '/root' }]) {
+      for (const verb of ['context', 'live']) {
+        const res = spawnSync('sh', [launcherDst, verb], { env: { ...unconfirmed, ...extra }, encoding: 'utf8' });
+        assert.equal(res.status, 3, `${verb} ${JSON.stringify(extra)}: ${res.stdout}`);
+        assert.match(res.stderr, /is not installed: no binary at/);
+        assert.doesNotMatch(res.stdout, /OPENAI_PLUGIN_WEB|requires a local computer/);
+      }
     }
   });
 
@@ -148,7 +163,7 @@ describe('OpenAI plugin staging', () => {
     assert.doesNotMatch(fs.readFileSync(launcherDst, 'utf8'), /npx -y|OPENAI_PLUGIN_LOCAL_HOOKS_OFFER|install-codex/);
 
     // A binary that is there but has no checksum is refused, in a web sandbox too: no hint, no exit 0.
-    const sandboxEnv = { PATH: '/usr/bin:/bin', HOME: '/tmp', IMPECCABLE_HOME: path.join(root, 'empty-cache') };
+    const sandboxEnv = { PATH: '/usr/bin:/bin', HOME: '/tmp', IMPECCABLE_HOME: path.join(root, 'empty-cache'), CHATGPT_SANDBOX: '1' };
     const os_ = process.platform === 'darwin' ? 'darwin' : 'linux';
     const arch = process.arch === 'arm64' ? 'arm64' : 'x64';
     const binDir = path.join(scriptsDir, 'bin', `${os_}-${arch}`);
@@ -161,9 +176,9 @@ describe('OpenAI plugin staging', () => {
     fs.rmSync(path.join(scriptsDir, 'bin'), { recursive: true, force: true });
 
     // The setup where upstream offers the hooks: a local Codex home, config.toml, npx on PATH.
-    // A container marker on this machine makes it a web sandbox, so that part needs a host.
-    if (['/.dockerenv', '/run/.containerenv', '/mnt/data', '/home/oai'].some((m) => fs.existsSync(m))) {
-      t.skip('runs in a container or sandbox; the local Codex case needs a host');
+    // A confirmed web sandbox marker on this machine changes the answer, so that part needs another machine.
+    if (['/mnt/data', '/home/oai'].some((m) => fs.existsSync(m))) {
+      t.skip('runs in a confirmed web sandbox; the local Codex case needs another machine');
       return;
     }
     const fakeHome = path.join(root, 'user-home');

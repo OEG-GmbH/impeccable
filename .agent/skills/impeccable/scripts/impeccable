@@ -197,6 +197,9 @@ esac
 # 0). Only when the binary is missing; a binary that is there but refused stays
 # refused. From upstream's launcher, without its local Codex hooks offer (that
 # one installs through npx, a download). Nothing here touches the network.
+# Only the confirmed signal counts (CHATGPT_SANDBOX, OPENAI_SANDBOX, /mnt/data,
+# /home/oai): upstream also takes any container or a HOME like /root or /tmp
+# for a web sandbox, which would hide a missing engine on our own hosts (R1-51).
 openai_plugin_root=""
 if [ -f "$skill_dir/../../.codex-plugin/plugin.json" ] || [ -f "$skill_dir/../../plugin.json" ]; then
   openai_plugin_root="$skill_dir/../.."
@@ -214,24 +217,6 @@ openai_plugin_confirmed_web() {
   return 1
 }
 
-openai_plugin_is_web_sandbox() {
-  openai_plugin_confirmed_web && return 0
-  if [ -n "${container:-}" ] || [ -n "${KUBERNETES_SERVICE_HOST:-}" ] || [ -n "${CODESPACES:-}" ]; then
-    return 0
-  fi
-  if [ "$os" != windows ]; then
-    if [ -e "/.dockerenv" ] || [ -e "/run/.containerenv" ]; then
-      return 0
-    fi
-  fi
-  if [ -z "${CODEX_HOME:-}" ]; then
-    case "${HOME:-}" in
-      ''|'/'|'/root'|'/tmp'|'/var/tmp'|'/tmp/'*|'/var/tmp/'*|'/nonexistent') return 0 ;;
-    esac
-  fi
-  return 1
-}
-
 openai_print_web_directive() {
   echo "OPENAI_PLUGIN_WEB: Running without a local Codex desktop hook setup. Do not mention hooks. All design workflows, references, and code edits work normally; if the user explicitly asks for a feature that needs a local computer (live browser preview, screenshots, Loop, or automatic hooks) and it is unavailable here, explain in one plain line that it requires a local computer."
 }
@@ -240,7 +225,7 @@ openai_print_web_directive() {
 # and for every other verb, which then gets the launcher's own message.
 openai_plugin_sandbox_fallback() {
   [ -n "$openai_plugin_root" ] || return 1
-  openai_plugin_is_web_sandbox || return 1
+  openai_plugin_confirmed_web || return 1
   case "${1:-}" in
     context)
       openai_print_web_directive
