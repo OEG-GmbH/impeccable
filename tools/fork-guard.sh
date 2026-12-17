@@ -239,6 +239,8 @@ need crates/live/src/copy_edit_agent.rs 'fn copy_edit_agent_defaults_to_chat_and
 need crates/mcp/src/browser.rs '        stamp_start(socket)?;' k
 need crates/mcp/src/browser.rs 'libc::timespec { tv_sec: now.as_secs() as _, tv_nsec: now.subsec_nanos() as _ },' k
 need crates/mcp/src/browser.rs 'libc::utimensat(libc::AT_FDCWD, path.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW)' k
+# atime first (left alone), mtime second (the stamp): swapped, the stamp lands in the atime (R1-47)
+before crates/mcp/src/browser.rs 'tv_nsec: libc::UTIME_OMIT' 'tv_nsec: now.subsec_nanos()' k
 need crates/mcp/src/browser.rs '(m.dev(), m.ino(), m.mtime(), m.mtime_nsec())' k
 need crates/mcp/tests/browser.rs 'fn a_relay_replacing_a_crashed_ones_file_is_news()' k
 

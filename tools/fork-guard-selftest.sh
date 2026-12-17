@@ -159,6 +159,14 @@ cat $f.selftest-new >$f && rm -f $f.selftest-new
 expect_red "router.rs: return None removed from the upload gate" "the prototype upload gate does not return"
 restore $f
 
+# the two timespecs of utimensat swapped: the start stamp would land in the atime (R1-47)
+f=crates/mcp/src/browser.rs
+backup $f
+awk '/tv_nsec: libc::UTIME_OMIT/ && !held { held = $0; next } { print } held != "" && /tv_nsec: now.subsec_nanos\(\)/ { print held; held = "" }' $f >$f.selftest-new
+cat $f.selftest-new >$f && rm -f $f.selftest-new
+expect_red "browser.rs: utimensat times swapped" "'tv_nsec: libc::UTIME_OMIT' is not before 'tv_nsec: now.subsec_nanos()'"
+restore $f
+
 # each of the two PATH probe gates (the probe itself and the cached answer, R1-08)
 for n in 1 2; do
   f=crates/cli/src/engine_cleanup.rs
