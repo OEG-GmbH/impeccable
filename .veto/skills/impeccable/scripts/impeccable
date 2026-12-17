@@ -142,9 +142,10 @@ exec_verified() {
 }
 
 # This script's directory without dirname or a subshell: what dirname "$0"
-# gives, made absolute by a cd there and back.
+# gives, made absolute by a cd there and back. A backslash separates too:
+# Windows hook commands spell the launcher C:\...\scripts\impeccable (upstream #1462).
 case $0 in
-  */*) dir=${0%/*} ;;
+  */*|*\\*) dir=${0%[/\\]*} ;;
   *) dir=. ;;
 esac
 [ -n "$dir" ] || dir=/
@@ -154,7 +155,8 @@ dir=$PWD
 skill_dir=${dir%/*}
 [ -n "$skill_dir" ] || skill_dir=/
 cd -- "$caller_pwd" || { echo "impeccable: cannot return to $caller_pwd" >&2; exit 127; }
-launcher="$dir/${0##*/}"
+launcher_base=${0##*/}
+launcher="$dir/${launcher_base##*\\}"
 # VS Code syncs a plugin without the executable bit. Its hooks run this through
 # sh, so restore the bit for the commands the skill runs directly (#1249).
 [ -x "$0" ] || chmod +x "$0" 2>/dev/null || :

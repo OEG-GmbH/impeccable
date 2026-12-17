@@ -4,16 +4,19 @@ Use this packet for the initial public submission of Impeccable. The release bui
 
 ## Submission type
 
-Choose **Skills only**. Impeccable has no MCP server. The package includes one skill, its referenced scripts and files, and a branded icon. It bundles no lifecycle hook, because OpenAI's review no longer accepts plugins that do.
+Choose **Skills only**. Impeccable has no MCP server. The package includes one skill, its referenced scripts and files, and a branded icon. It bundles no lifecycle hook, because OpenAI's review no longer accepts plugins that do (hooks cannot run in web ChatGPT).
 
-Without a hook, `impeccable context` tells the agent to run the bundled detector over the UI files it changed once the work is finished. The detector runs locally and does not call an Impeccable service. Per-edit checks need the hook, which a plugin install cannot wire today (`impeccable hooks on` finds no provider skill folder from the plugin cache). `npx impeccable install` sets it up, and Codex asks each user to review and trust it before it runs.
+When `impeccable context` runs from an OpenAI plugin install, it detects the host environment by capability (local Codex home + `npx` vs. web sandbox; unsure defaults to web; never prints env values or reads credential files):
+
+- **On a local ChatGPT / Codex desktop machine without hooks:** `impeccable context` emits a one-time offer describing automatic per-edit and end-of-turn UI checks. Because Codex's default local sandbox is read-only with network disabled, only after the user says yes does the agent ask to run `npx -y impeccable@<version> hooks install-codex` with escalation (checksum-verified as today), installing hooks only into `~/.impeccable/codex-hooks/` and merging into `$CODEX_HOME/hooks.json` without duplicating the plugin skill, preserving existing user hooks, cleaning up any stale/4.3.1 Impeccable entries, and leaving Codex's own `/hooks` trust prompt to the user. Safe to run twice; undone in one command with `hooks uninstall-codex` (which removes everything installed and nothing else). Declining records the choice so the prompt is not repeated.
+- **On web ChatGPT:** everything that can run in-model (all 24 design workflows, references, and code guidance) works normally, nothing mentions hooks or fails, and local-only features (`live`, `generate`, `shot`, `loop`, hooks) say in one plain line that they require a local computer when asked for.
 
 ## Listing
 
 - Plugin name: Impeccable
 - Publisher: Renaissance Geek Inc
 - Short description: Design and refine interfaces
-- Long description: Create, critique, and refine frontend interfaces with your coding agent. Impeccable provides 23 focused design commands, live browser iteration for exploring visual directions, and a bundled detector that flags common design anti-patterns.
+- Long description: Create, critique, and refine frontend interfaces with your coding agent. Impeccable provides 24 focused design commands, live browser iteration for exploring visual directions, and a bundled detector that flags common design anti-patterns.
 - Category: Creativity
 - Website: https://impeccable.style
 - Support: https://github.com/pbakaus/impeccable/issues
@@ -88,7 +91,7 @@ Use the verified Renaissance Geek Inc business identity. The generated manifest 
 
 ## Initial release notes
 
-Initial submission of Impeccable, a frontend design skill for ChatGPT and Codex. It packages one skill with 23 design workflows, referenced scripts and guidance, and a local anti-pattern detector. No MCP server, authentication, demo account, or private network is required. The only network request made by the skill is the documented optional daily version check to `https://impeccable.style/api/version`.
+Initial submission of Impeccable, a frontend design skill for ChatGPT and Codex. It packages one skill with 24 design workflows, referenced scripts and guidance, and a local anti-pattern detector. No MCP server, authentication, demo account, or private network is required. The skill's network requests are the documented optional daily version check to `https://impeccable.style/api/version`, the design-direction roll (`/api/roll`) and its choice ping (`/api/chosen`, skipped when telemetry is off) on the same host, a download of the pinned engine binary from GitHub releases when none is cached, and, only when the harness has no native image tool and `OPENAI_API_KEY` is set, `generate-image` calls to OpenAI's Images API (with any reference images, fetching URL references passed via `--ref`).
 
 ## Final checks
 
@@ -97,5 +100,5 @@ Initial submission of Impeccable, a frontend design skill for ChatGPT and Codex.
 - Confirm the website, support, privacy, and terms links are public.
 - Upload `dist/openai-plugin.zip` and confirm the scanner recognizes `skills/impeccable/SKILL.md` and finds no `hooks/` directory.
 - Enter exactly five positive and three negative tests from this packet.
-- Review the optional version check against the privacy policy.
+- Review the version check, roll and choice ping against the privacy policy.
 - Submit for review only after the automated scan is clean.

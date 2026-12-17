@@ -4,7 +4,6 @@
 //! detached with --detached-serve), and the blocking/detached server itself.
 
 use crate::jsp;
-use crate::question_page::PAGE;
 use crate::util::{exists, is_dir, iso_now, json_compact, json_pretty, mtime_ms, now_ms, safe_read, utf16_len, Env};
 use impeccable_common::Io;
 use serde_json::{json, Map, Value};
@@ -19,6 +18,10 @@ const NEXT_CLAIM_GRACE_MS: f64 = 10000.0;
 
 /// Past the once-a-minute timer cadence Chrome gives a tab hidden for 5 minutes.
 const PAGE_CLOSED_GRACE_MS: f64 = 90000.0;
+
+/// How long `--wait` keeps asking for reruns on one unanswered hand. A harness
+/// that wakes the agent on every exit pays a full turn per rerun (#1566).
+const WAIT_BUDGET_MS: f64 = 30.0 * 60.0 * 1000.0;
 
 struct Args<'a> {
     argv: &'a [String],
@@ -963,13 +966,23 @@ fn new_hand(cwd: &str, payload: &Value) -> Map<String, Value> {
 /// the NEXT line is printed after that, and again by a later `--wait` flip.
 /// `seed` (`roll_seed`) rides in it the same way, for the picker's ping.
 fn new_hand_dealt(cwd: &str, payload: &Value, worlds: &[Value], seed: Option<Value>) -> Map<String, Value> {
+    new_hand_with(cwd, payload, worlds, seed, false)
+}
+
+/// `new_hand_dealt`, with `ready`: when true (`--start --ready`), files
+/// already on disk at declared sketch/comp slots belong to this round (such as
+/// a Loop round falling back to the decision page) and are not recorded as
+/// stale `pre` fingerprints.
+fn new_hand_with(cwd: &str, payload: &Value, worlds: &[Value], seed: Option<Value>, ready: bool) -> Map<String, Value> {
     let comps = declared_comps(payload);
     let mut pre = Map::new();
     // Sketches share the comps' staleness rule: a re-roll that reuses a card
     // id must not show the sketch the last hand left at that path.
-    for c in comps.iter().chain(declared_html(payload).iter()) {
-        if let Some(fp) = file_fingerprint(&jsp::resolve(cwd, &[c.as_str()])) {
-            pre.insert(c.clone(), Value::String(fp));
+    if !ready {
+        for c in comps.iter().chain(declared_html(payload).iter()) {
+            if let Some(fp) = file_fingerprint(&jsp::resolve(cwd, &[c.as_str()])) {
+                pre.insert(c.clone(), Value::String(fp));
+            }
         }
     }
     let mut m = Map::new();
@@ -1034,12 +1047,20 @@ fn hand_marker_id(hand: &Map<String, Value>) -> String {
 /// carries this payload's digest (a restart keeps its fingerprints), else a
 /// new one, written before the server spawns. `worlds` (`dealt_worlds`) go
 /// into a new hand only: a restart keeps the worlds its hand was dealt.
+#[cfg(test)]
 fn start_hand(qdir: &str, key: &str, cwd: &str, payload: &Value, worlds: &[Value], seed: Option<Value>) -> Result<Map<String, Value>, String> {
+    start_hand_ready(qdir, key, cwd, payload, worlds, seed, false)
+}
+
+fn start_hand_ready(qdir: &str, key: &str, cwd: &str, payload: &Value, worlds: &[Value], seed: Option<Value>, ready: bool) -> Result<Map<String, Value>, String> {
     let digest = hand_digest(payload);
-    if let Some(h) = read_hand(qdir, key).filter(|h| h.get("digest").and_then(Value::as_str) == Some(digest.as_str())) {
+    if let Some(h) = read_hand(qdir, key).filter(|h| {
+        h.get("digest").and_then(Value::as_str) == Some(digest.as_str())
+            && (!ready || h.get("pre").and_then(Value::as_object).is_none_or(|p| p.is_empty()))
+    }) {
         return Ok(h);
     }
-    let h = new_hand_dealt(cwd, payload, worlds, seed);
+    let h = new_hand_with(cwd, payload, worlds, seed, ready);
     write_hand(qdir, key, &h)?;
     Ok(h)
 }
@@ -1124,6 +1145,538 @@ fn stale_sketches(cwd: &str, hand: Option<&Map<String, Value>>) -> Vec<String> {
     declared.into_iter().filter(|p| exists(&jsp::resolve(cwd, &[p.as_str()])) && !sketch_is_this_hands(cwd, p, hand)).collect()
 }
 
+fn is_allowed_sketch_image_ref(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() || s.starts_with('#') {
+        return true;
+    }
+    let b = s.as_bytes();
+    (b.len() >= 5 && b[..5].eq_ignore_ascii_case(b"data:"))
+        || (b.len() >= 5 && b[..5].eq_ignore_ascii_case(b"blob:"))
+}
+
+fn sanitize_sketch_ref(raw: &str) -> String {
+    let mut cleaned = String::new();
+    let mut prev_ws = false;
+    for ch in raw.trim().chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_ws && !cleaned.is_empty() {
+                cleaned.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            cleaned.push(ch);
+            prev_ws = false;
+        }
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.chars().count() > 120 {
+        let mut out: String = trimmed.chars().take(117).collect();
+        out.push_str("...");
+        out
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn push_unique_ref(out: &mut Vec<String>, raw: &str) {
+    let cleaned = sanitize_sketch_ref(raw);
+    if !cleaned.is_empty() && !out.contains(&cleaned) {
+        out.push(cleaned);
+    }
+}
+
+fn is_css_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn scan_css_for_blocked_image_urls(css: &str, out: &mut Vec<String>) {
+    let bytes = css.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    let mut brace_depth = 0usize;
+    let mut pending_font_face = false;
+    let mut font_face_depth: Option<usize> = None;
+    let mut in_import = false;
+    let mut paren_depth = 0usize;
+    let mut image_set_depth: Option<usize> = None;
+
+    while i < n {
+        // CSS comments `/* ... */`
+        if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = if i + 1 < n { i + 2 } else { n };
+            continue;
+        }
+
+        // At-rule tracking (`@font-face` uses font-src, `@import` uses style-src).
+        if bytes[i] == b'@' {
+            let rest = &bytes[i + 1..];
+            if rest.len() >= 9
+                && rest[..9].eq_ignore_ascii_case(b"font-face")
+                && rest.get(9).is_none_or(|b| !is_css_ident_byte(*b))
+            {
+                pending_font_face = true;
+                i += 10;
+                continue;
+            }
+            if rest.len() >= 6
+                && rest[..6].eq_ignore_ascii_case(b"import")
+                && rest.get(6).is_none_or(|b| !is_css_ident_byte(*b))
+            {
+                in_import = true;
+                i += 7;
+                continue;
+            }
+        }
+
+        // Quoted CSS strings (outside `url(...)`): skip, except bare string
+        // image candidates directly inside `image-set(...)`.
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            let start = i + 1;
+            i += 1;
+            while i < n {
+                if bytes[i] == b'\\' && i + 1 < n {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    break;
+                }
+                i += 1;
+            }
+            let inner = &css[start..i];
+            if i < n {
+                i += 1;
+            }
+            if !in_import
+                && font_face_depth.is_none()
+                && image_set_depth.is_some_and(|d| d == paren_depth)
+                && !is_allowed_sketch_image_ref(inner)
+            {
+                push_unique_ref(out, inner);
+            }
+            continue;
+        }
+
+        // `image-set(` / `-webkit-image-set(`
+        let image_set_len = if n - i >= 10
+            && bytes[i..i + 10].eq_ignore_ascii_case(b"image-set(")
+            && (i == 0 || !is_css_ident_byte(bytes[i - 1]))
+        {
+            Some(10)
+        } else if n - i >= 18
+            && bytes[i..i + 18].eq_ignore_ascii_case(b"-webkit-image-set(")
+            && (i == 0 || !is_css_ident_byte(bytes[i - 1]))
+        {
+            Some(18)
+        } else {
+            None
+        };
+        if let Some(len) = image_set_len {
+            paren_depth += 1;
+            if image_set_depth.is_none() {
+                image_set_depth = Some(paren_depth);
+            }
+            i += len;
+            continue;
+        }
+
+        // `url(...)`
+        if n - i >= 4
+            && bytes[i..i + 4].eq_ignore_ascii_case(b"url(")
+            && (i == 0 || !is_css_ident_byte(bytes[i - 1]))
+        {
+            i += 4;
+            while i < n && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let url_slice = if i < n && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                let start = i;
+                while i < n {
+                    if bytes[i] == b'\\' && i + 1 < n {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == quote {
+                        break;
+                    }
+                    i += 1;
+                }
+                let s = &css[start..i];
+                if i < n {
+                    i += 1;
+                }
+                while i < n && bytes[i] != b')' {
+                    i += 1;
+                }
+                if i < n {
+                    i += 1;
+                }
+                s
+            } else {
+                let start = i;
+                while i < n && bytes[i] != b')' && !bytes[i].is_ascii_whitespace() {
+                    if bytes[i] == b'\\' && i + 1 < n {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                }
+                let s = &css[start..i];
+                while i < n && bytes[i] != b')' {
+                    i += 1;
+                }
+                if i < n {
+                    i += 1;
+                }
+                s
+            };
+            if !in_import && font_face_depth.is_none() && !is_allowed_sketch_image_ref(url_slice) {
+                push_unique_ref(out, url_slice);
+            }
+            continue;
+        }
+
+        match bytes[i] {
+            b'{' => {
+                brace_depth += 1;
+                if pending_font_face {
+                    font_face_depth = Some(brace_depth);
+                    pending_font_face = false;
+                }
+                in_import = false;
+            }
+            b'}' => {
+                if font_face_depth == Some(brace_depth) {
+                    font_face_depth = None;
+                }
+                brace_depth = brace_depth.saturating_sub(1);
+                pending_font_face = false;
+                in_import = false;
+            }
+            b';' => {
+                pending_font_face = false;
+                in_import = false;
+            }
+            b'(' => paren_depth += 1,
+            b')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                if image_set_depth.is_some_and(|d| paren_depth < d) {
+                    image_set_depth = None;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+fn scan_srcset(value: &str, out: &mut Vec<String>) {
+    let bytes = value.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    while i < n {
+        while i < n && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        let start = i;
+        let is_data = n - i >= 5 && bytes[i..i + 5].eq_ignore_ascii_case(b"data:");
+        while i < n && !bytes[i].is_ascii_whitespace() {
+            if !is_data && bytes[i] == b',' {
+                break;
+            }
+            i += 1;
+        }
+        let raw_token = &value[start..i];
+        let had_trailing_comma = raw_token.ends_with(',');
+        let url = raw_token.trim_end_matches(',');
+        if !is_allowed_sketch_image_ref(url) {
+            push_unique_ref(out, url);
+        }
+        if !had_trailing_comma {
+            while i < n && bytes[i] != b',' {
+                i += 1;
+            }
+            if i < n && bytes[i] == b',' {
+                i += 1;
+            }
+        }
+    }
+}
+
+fn decode_style_attr_quotes(raw: &str) -> std::borrow::Cow<'_, str> {
+    if !raw.contains('&') {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+    let decoded = raw
+        .replace("&quot;", "\"")
+        .replace("&#34;", "\"")
+        .replace("&#x22;", "\"")
+        .replace("&#X22;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&#X27;", "'");
+    std::borrow::Cow::Owned(decoded)
+}
+
+fn find_closing_raw_tag(html: &str, from: usize, tag: &str) -> Option<(usize, usize)> {
+    let bytes = html.as_bytes();
+    let tag_bytes = tag.as_bytes();
+    let n = bytes.len();
+    let mut i = from;
+    while i + 2 + tag_bytes.len() <= n {
+        if bytes[i] == b'<'
+            && bytes[i + 1] == b'/'
+            && bytes[i + 2..i + 2 + tag_bytes.len()].eq_ignore_ascii_case(tag_bytes)
+        {
+            let after = i + 2 + tag_bytes.len();
+            if after < n && (bytes[after] == b'>' || bytes[after].is_ascii_whitespace() || bytes[after] == b'/') {
+                let mut end = after;
+                while end < n && bytes[end] != b'>' {
+                    end += 1;
+                }
+                let next = if end < n { end + 1 } else { n };
+                return Some((i, next));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Image URLs in an HTML sketch that the sketch route's `img-src data: blob:`
+/// CSP blocks (relative paths, `http(s)://`, etc.). Returns deduplicated
+/// references in first-seen order.
+fn sketch_blocked_image_refs(html: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = html.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+
+    while i < n {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        // HTML comment `<!-- ... -->`
+        if n - i >= 4 && &bytes[i..i + 4] == b"<!--" {
+            i += 4;
+            while i + 2 < n && &bytes[i..i + 3] != b"-->" {
+                i += 1;
+            }
+            i = if i + 2 < n { i + 3 } else { n };
+            continue;
+        }
+        // Closing tag, doctype, CDATA, processing instruction
+        if i + 1 >= n || !bytes[i + 1].is_ascii_alphabetic() {
+            i += 1;
+            while i < n && bytes[i] != b'>' {
+                i += 1;
+            }
+            if i < n {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Opening tag name
+        let tag_start = i + 1;
+        i = tag_start;
+        while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b':') {
+            i += 1;
+        }
+        let tag = html[tag_start..i].to_ascii_lowercase();
+        let mut is_image_input = false;
+        let mut input_src: Option<&str> = None;
+
+        // Attributes until `>`
+        while i < n {
+            while i < n && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+                i += 1;
+            }
+            if i >= n || bytes[i] == b'>' {
+                if i < n {
+                    i += 1;
+                }
+                break;
+            }
+            let attr_start = i;
+            while i < n && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' && bytes[i] != b'>' && bytes[i] != b'/' {
+                i += 1;
+            }
+            let attr = html[attr_start..i].to_ascii_lowercase();
+            while i < n && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let val: Option<&str> = if i < n && bytes[i] == b'=' {
+                i += 1;
+                while i < n && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if i < n && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                    let quote = bytes[i];
+                    i += 1;
+                    let vstart = i;
+                    while i < n && bytes[i] != quote {
+                        i += 1;
+                    }
+                    let v = &html[vstart..i];
+                    if i < n {
+                        i += 1;
+                    }
+                    Some(v)
+                } else {
+                    let vstart = i;
+                    while i < n && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                        i += 1;
+                    }
+                    Some(&html[vstart..i])
+                }
+            } else {
+                None
+            };
+
+            let Some(val) = val else { continue };
+            if attr == "style" {
+                let decoded = decode_style_attr_quotes(val);
+                scan_css_for_blocked_image_urls(&decoded, &mut out);
+            }
+            match tag.as_str() {
+                "img" => {
+                    if attr == "src" && !is_allowed_sketch_image_ref(val) {
+                        push_unique_ref(&mut out, val);
+                    } else if attr == "srcset" {
+                        scan_srcset(val, &mut out);
+                    }
+                }
+                "source" => {
+                    if attr == "srcset" {
+                        scan_srcset(val, &mut out);
+                    }
+                }
+                "image" => {
+                    if (attr == "href" || attr == "xlink:href") && !is_allowed_sketch_image_ref(val) {
+                        push_unique_ref(&mut out, val);
+                    }
+                }
+                "video" => {
+                    if attr == "poster" && !is_allowed_sketch_image_ref(val) {
+                        push_unique_ref(&mut out, val);
+                    }
+                }
+                "input" => {
+                    if attr == "type" && val.trim().eq_ignore_ascii_case("image") {
+                        is_image_input = true;
+                    } else if attr == "src" {
+                        input_src = Some(val);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if tag == "input" && is_image_input {
+            if let Some(src) = input_src {
+                if !is_allowed_sketch_image_ref(src) {
+                    push_unique_ref(&mut out, src);
+                }
+            }
+        }
+
+        if tag == "style" {
+            let content_start = i;
+            if let Some((close_start, after_close)) = find_closing_raw_tag(html, content_start, "style") {
+                scan_css_for_blocked_image_urls(&html[content_start..close_start], &mut out);
+                i = after_close;
+            } else {
+                scan_css_for_blocked_image_urls(&html[content_start..], &mut out);
+                i = n;
+            }
+        } else if matches!(tag.as_str(), "script" | "textarea" | "title") {
+            if let Some((_, after_close)) = find_closing_raw_tag(html, i, &tag) {
+                i = after_close;
+            } else {
+                i = n;
+            }
+        }
+    }
+
+    out
+}
+
+/// Declared HTML sketches on disk that contain image URLs blocked by the sketch
+/// route's `img-src data: blob:` CSP.
+fn blocked_sketch_images(
+    cwd: &str,
+    sketches: &[String],
+    hand: Option<&Map<String, Value>>,
+    only_this_hands: bool,
+) -> Vec<(String, Vec<String>)> {
+    let mut found = Vec::new();
+    for rel in sketches {
+        let abs = jsp::resolve(cwd, &[rel.as_str()]);
+        if is_dir(&abs) {
+            continue;
+        }
+        if only_this_hands && !sketch_is_this_hands(cwd, rel, hand) {
+            continue;
+        }
+        let Some(text) = safe_read(&abs) else { continue };
+        let refs = sketch_blocked_image_refs(&text);
+        if !refs.is_empty() {
+            found.push((rel.clone(), refs));
+        }
+    }
+    found
+}
+
+fn blocked_sketch_images_for_hand(cwd: &str, hand: Option<&Map<String, Value>>) -> Vec<(String, Vec<String>)> {
+    let Some(h) = hand else { return vec![] };
+    let declared: Vec<String> = h
+        .get("sketches")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    blocked_sketch_images(cwd, &declared, hand, true)
+}
+
+/// Warning line for declared HTML sketches that reference images outside their
+/// own file; the sketch CSP (`img-src data: blob:`) blocks relative and
+/// external image URLs silently unless inlined.
+fn sketch_blocked_images_line(blocked: &[(String, Vec<String>)]) -> String {
+    const MAX_SHOWN: usize = 5;
+    let summary: Vec<String> = blocked
+        .iter()
+        .map(|(path, refs)| {
+            if refs.len() <= MAX_SHOWN {
+                format!("{} ({})", path, refs.join(", "))
+            } else {
+                format!(
+                    "{} ({}, +{} more)",
+                    path,
+                    refs[..MAX_SHOWN].join(", "),
+                    refs.len() - MAX_SHOWN
+                )
+            }
+        })
+        .collect();
+    format!(
+        "SKETCH IMAGE BLOCKED: these sketch files reference images outside the file, which the sketch CSP (img-src data: blob:) blocks: {}. Inline each picture as a data: URL (or inline SVG) and rewrite the sketch now.\n",
+        summary.join("; ")
+    )
+}
+
 /// Declared comps whose file is still the one an earlier round left.
 fn stale_comps(cwd: &str, comps: &[String], hand: Option<&Map<String, Value>>) -> Vec<String> {
     comps.iter().filter(|c| exists(&jsp::resolve(cwd, &[c.as_str()])) && !comp_is_this_hands(cwd, c, hand)).cloned().collect()
@@ -1187,6 +1740,15 @@ fn comps_missing_sidecar(cwd: &str, comps: &[String], hand: Option<&Map<String, 
         .filter(|c| comp_is_this_hands(cwd, c, hand) && !exists(&format!("{}.json", jsp::resolve(cwd, &[c.as_str()]))))
         .cloned()
         .collect()
+}
+
+/// The note for declared HTML sketches that already sit on disk from before
+/// this round began; the page ignores them until rewritten after serving.
+fn stale_sketches_line(stale: &[String]) -> String {
+    format!(
+        "SKETCH STALE: these sketch files predate this round, so the page is still waiting on them: {}. Rewrite each now; the page shows a sketch only once it is written after the round was served.\n",
+        stale.join(", ")
+    )
 }
 
 /// The `--wait` note for files an earlier round left at this hand's slots.
@@ -1266,7 +1828,7 @@ fn schema_json() -> Value {
     })
 }
 
-const SCHEMA_NOTE: &str = "\nOption ids return verbatim in ANSWER; \"reroll\" and \"canon\" are reserved. On a direction or surface round (a payload carrying buildPath) every option declares kind, and --start and --update refuse the payload until it does: \"assigned\" on the assigned direction or a surface round\u{2019}s dealt lead, \"pick\" on the IMPECCABLE\u{2019}S PICK card, \"challenger\" on each dealt challenger, \"grounded\" on any other direction of your own (a safer round\u{2019}s lineup, any number), \"dealt\" on a surface round\u{2019}s other dealt structures; every challenger also carries catalogId, the SOURCE ID concept-seed printed for that world (never the card\u{2019}s own id), checked against the worlds the roll dealt; canonCard may carry kind \"canon\". The page sends the choice ping from these fields. hero/board/comp accept URLs or local paths; comp slots may point at files that do not exist yet (serve first, generate after; the page polls until they land, so never block serving on generation). hero on a challenger is the inspiration it draws from and renders picture-in-picture beside the comp, never as the promise of the build. verdict routes rendering: \"wins\" and \"competitive\" challengers keep full cards, \"declined\" ones render demoted after them (narrow, quiet, art as a labeled thumb, \"Adopt anyway\"), with their kept line on the front; the page reorders declined cards to the end on its own. raised on the assigned card renders each donation as a named raise line. Salience parity: when the assigned card declares no comp (no image generation this round), catalog art on every card demotes to a labeled thumb, so what looks important is the verdict’s call, never rendering luck. canonCard renders the standing exit as a subordinate card with the same anatomy; without it, canon stays a quiet footer action. Include canon only for visual-direction rounds; never present it as your own recommendation. The pick card is a kicker convention, not a field: kicker \"IMPECCABLE’S PICK\" on your top-ranked grounded candidate, one at most, never in the lead slot. Every card gets the full anatomy, challengers, canon, and declined included: thesis, palette, materials, viewport, risk; the seed already hands you each challenger’s system rules, so a card with no palette chips is an authoring gap, not a data gap. Keep thesis and each fact to one short sentence: the card front shows thesis, identity, and a two-line risk, while first viewport and the case read on the card back behind the Details chip, so long facts cost the reader a flip, not the page its scanability. A card with no imagery at all has no back; its full read renders on the front, so a text-only round loses nothing. A card may declare \"html\", a local path to one self-contained HTML file of the first viewport (1440 x 900 by default; \"htmlFrame\": \"390x844\" names a phone or native surface's first screen): the page draws it in the media slot as a skeleton (text under 22px becomes bars, so composition, palette and display type read and the copy does not) once the file lands, polling until it does, counts only a file written after the round was served, and opens the file as written from the expand chip; code-led and image-less rounds use it, a comp face wins over it, and ANSWER carries the picked card's html. A card with neither may declare \"wireframe\" ({\"cols\":12,\"rows\":10,\"regions\":[{\"label\":\"nav rail\",\"x\":0,\"y\":0,\"w\":3,\"h\":10,\"accent\":true}]}): the page draws it as a layout schematic in the media slot; surface-scope rounds use it on code-led builds, it never counts toward salience, and the card keeps its full read on the front. The comp slot carries the card’s full-fidelity direction comp (the legacy key \"sketch\" is accepted as an alias). Comp aspect follows the surface: portrait at device viewport for native or mobile-first surfaces, landscape otherwise; the page adapts its cards to either. reroll accepts true or { \"registers\": [\"safer\", \"bolder\"] }: the register buttons steer the next hand along the familiar-to-bold axis, the answer carries \"register\", and you re-run concept-seed with --register <value> for the next round; offer the registers on direction rounds, and never pre-select one. buildPath rides the payload as { \"value\": \"comp\"|\"code\", \"toggle\": true }: the value is the recorded default (.impeccable/config.json buildPath, or .impeccable/config.local.json where one machine differs) and the toggle renders a footer switch whose flip binds that session only; the ANSWER then carries buildPath plus buildPathFlipped. On a code-led round each card still declares its comp path as a flip reserve: wireframes render, and a flip to comp makes --wait return once with BUILD PATH FLIPPED so you generate the comps into the declared slots while the round stays open; a flip back to code is free, and a comp that already landed stays as the critique reference. The toggle may only be offered when image generation exists: a harness with no image tool and no API key never sets toggle: true, so the choice never renders where comps cannot be made, and code-led simply rides as the untoggleable value. followup: true keeps the table open after a pick for a second round via --update; send the next payload immediately, the page is waiting on it.";
+const SCHEMA_NOTE: &str = "\nOption ids return verbatim in ANSWER; \"reroll\" and \"canon\" are reserved. On a direction or surface round (a payload carrying buildPath) every option declares kind, and --start and --update refuse the payload until it does: \"assigned\" on the assigned direction or a surface round\u{2019}s dealt lead, \"pick\" on the IMPECCABLE\u{2019}S PICK card, \"challenger\" on each dealt challenger, \"grounded\" on any other direction of your own (a safer round\u{2019}s lineup, any number), \"dealt\" on a surface round\u{2019}s other dealt structures; every challenger also carries catalogId, the SOURCE ID concept-seed printed for that world (never the card\u{2019}s own id), checked against the worlds the roll dealt; canonCard may carry kind \"canon\". The page sends the choice ping from these fields. hero/board/comp accept URLs or local paths; comp slots may point at files that do not exist yet (serve first, generate after; the page polls until they land, so never block serving on generation). hero on a challenger is the inspiration it draws from: the page shows it, captioned \"Inspiration, not your page\", on a card with no comp, sketch or wireframe, or in place of a comp that has not landed after four minutes, never as the promise of the build. verdict routes rendering: \"wins\" and \"competitive\" challengers are drawn as cards, \"declined\" ones are not drawn at all (their ids still answer). canonCard draws the standing exit as the last card; without it, canon is a quiet button under the cards. Include canon only for visual-direction rounds; never present it as your own recommendation. The pick card is a kicker convention, not a field: kicker \"IMPECCABLE’S PICK\" on your top-ranked grounded candidate, one at most, never in the lead slot. Every card gets the full anatomy, challengers, canon, and declined included: thesis, palette, materials, viewport, risk; the seed already hands you each challenger’s system rules, so a card with no palette chips is an authoring gap, not a data gap. Keep thesis and each fact to one short sentence: the page draws a card as its picture, its label and its thesis (body when there is no thesis) in two lines at most, for someone who is not a designer; kicker, lineage, palette, materials, viewport, case, risk, kept and raised are not drawn. A card with no imagery at all draws its label and thesis alone. A card may declare \"html\", a local path to one self-contained HTML file of the first viewport (1440 x 900 by default; \"htmlFrame\": \"390x844\" names a phone or native surface's first screen): the page draws it as the card's picture, a skeleton (text under 22px becomes bars, so composition, palette and display type read and the copy does not) once the file lands, polling until it does, counts only a file written after the round was served, and shows the file as written in its large view; code-led and image-less rounds use it, a comp wins over it, and ANSWER carries the picked card's html. A card with neither may declare \"wireframe\" ({\"cols\":12,\"rows\":10,\"regions\":[{\"label\":\"nav rail\",\"x\":0,\"y\":0,\"w\":3,\"h\":10,\"accent\":true}]}): the page draws it as a layout schematic for the card's picture; surface-scope rounds use it on code-led builds. The comp slot carries the card’s full-fidelity direction comp (the legacy key \"sketch\" is accepted as an alias). Comp aspect follows the surface: portrait at device viewport for native or mobile-first surfaces, landscape otherwise; the page adapts its cards to either. reroll accepts true or { \"registers\": [\"safer\", \"bolder\"] }: the page draws one \"Show me three more\" button either way and no register buttons, so the familiar-to-bold steer arrives as words in the answer's steer (the box needs steer: true); an answer that does carry \"register\" means you re-run concept-seed with --register <value> for the next round; offer the registers on direction rounds, and never pre-select one. buildPath rides the payload as { \"value\": \"comp\"|\"code\", \"toggle\": true }: the value is the recorded default (.impeccable/config.json buildPath, or .impeccable/config.local.json where one machine differs) and the page draws no switch for the toggle, so a flip, which binds that session only, can come only from a client that posts /build-path; the ANSWER then carries buildPath plus buildPathFlipped. On a code-led round each card still declares its comp path as a flip reserve: sketches or wireframes are the pictures and the comp is not drawn, and a flip to comp makes --wait return once with BUILD PATH FLIPPED so you generate the comps into the declared slots while the round stays open; a flip back to code is free, and a comp that already landed stays as the critique reference. The toggle may only be offered when image generation exists: a harness with no image tool and no API key never sets toggle: true, so the choice never renders where comps cannot be made, and code-led simply rides as the untoggleable value. followup: true keeps the table open after a pick for a second round via --update; send the next payload immediately, the page is waiting on it.";
 
 /// JS: Number(arg('timeout','900')) etc.
 fn js_number_arg(a: &Args, name: &str, fallback: &str) -> f64 {
@@ -1289,7 +1851,28 @@ fn js_json_error(text: &str, e: &serde_json::Error) -> String {
     format!("Unexpected token in JSON ({})", e)
 }
 
+fn usage() -> &'static str {
+    concat!(
+        "Usage: impeccable serve-question --start --payload <file> [--key <key>] [--open]\n",
+        "           [--timeout <sec>] [--idle-grace <sec>]\n",
+        "       impeccable serve-question --wait --key <key> [--poll <sec>]\n",
+        "       impeccable serve-question --update --key <key> --payload <file>\n",
+        "       impeccable serve-question --stop --key <key>\n",
+        "       impeccable serve-question --schema\n",
+        "\n",
+        "Serve a decision round as a page in the browser and collect the user's answer.\n",
+        "--start serves it in the background and prints the page URL and a key; --wait\n",
+        "collects the answer; --schema prints the payload shape. Without a mode it serves\n",
+        "in the foreground, reading the payload from --payload or stdin.",
+    )
+}
+
 pub fn run(argv: &[String], io: &mut Io) -> i32 {
+    // Help serves nothing and reads no payload from stdin (#1887).
+    if argv.iter().any(|a| a == "--help" || a == "-h") {
+        io.out(&format!("{}\n", usage()));
+        return 0;
+    }
     let a = Args { argv };
     let env = io.env.clone();
     let cwd = io.cwd.to_string_lossy().into_owned();
@@ -1299,11 +1882,14 @@ pub fn run(argv: &[String], io: &mut Io) -> i32 {
     }
     let wants_browser = !a.has("no-open") && !a.has("wait") && !a.has("stop") && !a.has("schema") && !a.has("update");
     if wants_browser && !env_set(&env, "IMPECCABLE_QUESTION_FORCE") {
+        // `claude -p` and the Agent SDK set an sdk-* entrypoint: nobody is there to answer.
+        let unattended = env.get("CLAUDE_CODE_ENTRYPOINT").is_some_and(|v| v.starts_with("sdk"));
         let headless = env_set(&env, "CI")
+            || unattended
             || (env_set(&env, "SSH_CONNECTION") && !env_set(&env, "DISPLAY"))
             || (cfg!(target_os = "linux") && !env_set(&env, "DISPLAY") && !env_set(&env, "WAYLAND_DISPLAY"));
         if headless {
-            io.out("serve-question: no browser detected in this environment (CI/headless/remote); use the structured question tool instead. Set IMPECCABLE_QUESTION_FORCE=1 to serve anyway.\n");
+            io.out("serve-question: no browser here (CI, headless or remote). Ask with the structured question tool; if no one can answer, take the default (the assigned card, else your recommended option), say in one line what you chose and how to change it, and carry on. Set IMPECCABLE_QUESTION_FORCE=1 to serve anyway.\n");
             return 2;
         }
     }
@@ -1385,7 +1971,16 @@ pub fn run(argv: &[String], io: &mut Io) -> i32 {
             (comps_missing_sidecar(&cwd, &comps, hand.as_ref()), stale_comps(&cwd, &comps, hand.as_ref()), landed_decision_comps(&cwd, &comps, hand.as_ref()), comps)
         };
         if !answered() {
-            io.out(&format!("WAITING: no answer yet after {}s; run --wait --key {} again\n", crate::util::js_number_to_string(poll_sec), key));
+            // The clock starts at the later of this hand (a re-roll) and this
+            // server (a restart that reuses the hand).
+            let state = read_state(&qdir, &key);
+            let began = [hand.as_ref().and_then(|h| num_field(h, "startedAt")), state.as_ref().and_then(|s| num_field(s, "startedAt"))].into_iter().flatten().reduce(f64::max);
+            if began.is_some_and(|b| now_ms() - b > WAIT_BUDGET_MS) {
+                let url = state.as_ref().and_then(|s| s.get("url").and_then(Value::as_str)).unwrap_or_default();
+                io.out(&format!("PENDING: no answer after {} minutes on this hand, and the page is still served at {}. Stop rerunning --wait: tell the user the choice is waiting on that page and to tell you once they pick, then end your turn; when they do, run --wait --key {} once to collect it. Do not take a default or switch to the structured question tool while the page is open.\n", WAIT_BUDGET_MS / 60000.0, url, key));
+                return 5;
+            }
+            io.out(&format!("WAITING: no answer yet after {}s; the user is still deciding. Run --wait --key {} again without messaging them.\n", crate::util::js_number_to_string(poll_sec), key));
             if !missing.is_empty() {
                 io.out(&sidecar_missing_line(&env, &cwd, &missing));
             }
@@ -1395,7 +1990,11 @@ pub fn run(argv: &[String], io: &mut Io) -> i32 {
                 io.out(&stale_comps_line(&env, &cwd, &stale));
             }
             if !stale_sketch.is_empty() {
-                io.out(&format!("SKETCH STALE: these sketch files predate this round, so the page is still waiting on them: {}. Rewrite each now; the page shows a sketch only once it is written after the round was served.\n", stale_sketch.join(", ")));
+                io.out(&stale_sketches_line(&stale_sketch));
+            }
+            let blocked_sketch_imgs = blocked_sketch_images_for_hand(&cwd, hand.as_ref());
+            if !blocked_sketch_imgs.is_empty() {
+                io.out(&sketch_blocked_images_line(&blocked_sketch_imgs));
             }
             if landed && render_check_due(&qdir, &key, hand.as_ref()) {
                 io.out(&render_check_line(&env, &cwd));
@@ -1495,6 +2094,14 @@ pub fn run(argv: &[String], io: &mut Io) -> i32 {
         if comps_expected(&next_round, &cwd, Some(&hand)) {
             io.out(&visualize_next_line(&env, &cwd, Some(&hand)));
         }
+        let stale_sketch = stale_sketches(&cwd, Some(&hand));
+        if !stale_sketch.is_empty() {
+            io.out(&stale_sketches_line(&stale_sketch));
+        }
+        let blocked_sketch_imgs = blocked_sketch_images(&cwd, &declared_html(&next_round), Some(&hand), false);
+        if !blocked_sketch_imgs.is_empty() {
+            io.out(&sketch_blocked_images_line(&blocked_sketch_imgs));
+        }
         return 0;
     }
 
@@ -1525,7 +2132,7 @@ pub fn run(argv: &[String], io: &mut Io) -> i32 {
         // Every round starts here, and its decision comps land in `.impeccable/mocks/decision/` after the page serves.
         impeccable_common::git::ignore_runtime_output(&cwd);
         let key = a.arg("key").unwrap_or_else(random_key);
-        let hand = match start_hand(&qdir, &key, &cwd, &start_payload, &dealt_worlds(roll.as_deref(), &start_payload), seed_with_key(roll_seed(roll.as_deref(), &start_payload), &env, &cwd)) {
+        let hand = match start_hand_ready(&qdir, &key, &cwd, &start_payload, &dealt_worlds(roll.as_deref(), &start_payload), seed_with_key(roll_seed(roll.as_deref(), &start_payload), &env, &cwd), a.has("ready")) {
             Ok(h) => h,
             Err(e) => {
                 io.err(&format!("serve-question: could not record the hand ({}); the page was not served. Make .impeccable/questions/ writable and rerun --start.\n", e));
@@ -1602,6 +2209,14 @@ pub fn run(argv: &[String], io: &mut Io) -> i32 {
         if comps_expected(&start_payload, &cwd, Some(&hand)) {
             io.out(&visualize_next_line(&env, &cwd, Some(&hand)));
         }
+        let stale_sketch = stale_sketches(&cwd, Some(&hand));
+        if !stale_sketch.is_empty() {
+            io.out(&stale_sketches_line(&stale_sketch));
+        }
+        let blocked_sketch_imgs = blocked_sketch_images(&cwd, &declared_html(&start_payload), Some(&hand), false);
+        if !blocked_sketch_imgs.is_empty() {
+            io.out(&sketch_blocked_images_line(&blocked_sketch_imgs));
+        }
         io.out(&format!("Then collect the answer with: {} --wait --key {}\n", crate::provider::detect(&env, &cwd).verb_cmd("serve-question"), key));
         return 0;
     }
@@ -1640,7 +2255,7 @@ pub fn run(argv: &[String], io: &mut Io) -> i32 {
         let _ = std::fs::create_dir_all(&qdir);
         ignore_questions_dir(&qdir);
         let key = a.arg("key").unwrap_or_default();
-        let mut st = json!({ "pid": std::process::id(), "port": actual_port, "url": url });
+        let mut st = json!({ "pid": std::process::id(), "port": actual_port, "url": url, "startedAt": now_ms() as i64 });
         let comps = declared_comps(&state.lock().unwrap().payload);
         if !comps.is_empty() {
             st["comps"] = json!(comps);
@@ -1900,6 +2515,8 @@ pub fn run(argv: &[String], io: &mut Io) -> i32 {
                     .filter(|h| h.get("digest").and_then(Value::as_str) == Some(hand_digest(&st.payload).as_str()))
                     .and_then(|h| h.get("seed").cloned())
                     .and_then(|seed| crate::telemetry::picker_choice(&seed, &st.payload, option_id.as_str().unwrap_or(""), ans.get("register").and_then(Value::as_str)))
+                    // Nobody has answered the usage question, for good or for this design.
+                    .filter(|p| crate::telemetry::may_send(&env, &st.cwd, p.key.as_deref()))
                     .and_then(|mut p| {
                         let round = crate::telemetry::Ledger::new(&env, &st.cwd).claim(p.key.as_deref().unwrap_or(""), p.reroll.unwrap_or(0))?;
                         p.ping_id = round.ping_id;
@@ -2282,158 +2899,15 @@ impl ServerState {
         Ok(())
     }
 
-    /// JS: page(waiting)
+    /// The decision page for the loaded round: per option a picture, a name,
+    /// one sentence and one filled button. `waiting` serves it mid-wait, when
+    /// a re-roll or a followup pick is collected and the next round is not here.
     fn page(&self, waiting: bool) -> String {
         let wait_budget_ms = if waiting { (self.awaiting_next_since + self.idle_grace_ms - now_ms()).max(0.0) } else { self.idle_grace_ms };
-        let flip_chip = |label: &str| format!("<button type=\"button\" class=\"chip flip\" aria-label=\"Flip the card\"><svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><path d=\"M12 4a8 8 0 1 1-8 8\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\"/><path d=\"M4 5.5V12h6.5\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg><span>{}</span></button>", label);
-        let expand_chip = "<button type=\"button\" class=\"chip expand\" aria-label=\"Expand the image\"><svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><path d=\"M4 9V4h5M20 15v5h-5M20 9V4h-5M4 15v5h5\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg></button>";
-        let fact = |label: &str, value: Option<&Value>, cls: &str| -> String {
-            match value.filter(|v| crate::staleness::js_truthy(v)) {
-                Some(v) => format!("<p class=\"fact{}\"><span class=\"fact-label\">{}</span>{}</p>", if cls.is_empty() { String::new() } else { format!(" {}", cls) }, label, esc(v)),
-                None => String::new(),
-            }
-        };
-        let demoted = |o: &Value| o.get("verdict").and_then(|v| v.as_str()) == Some("declined");
-        let build_path = self.build_path_default.clone();
-        let code_led = build_path.as_ref().map(|b| b.0 == "code").unwrap_or(false);
-        let has = |o: &Value, k: &str| truthy(o, k);
-        let identity_round = !(self.options.first().map(|o| has(o, "compSrc") || has(o, "heroSrc") || has(o, "boardSrc")).unwrap_or(false));
-        let face_comp = |o: &Value| -> Option<String> { if demoted(o) || code_led { None } else { str_of(o, "compSrc") } };
-        // An HTML sketch is the face wherever no comp is: a code-led round, or
-        // a round without image generation. A comp, when one is the face, wins.
-        let face_html = |o: &Value| -> Option<String> { if demoted(o) || face_comp(o).is_some() { None } else { str_of(o, "htmlSrc") } };
-        let thumb_only = |o: &Value| face_comp(o).is_none() && face_html(o).is_none() && (has(o, "heroSrc") || has(o, "boardSrc")) && (demoted(o) || identity_round);
-        let has_media = |o: &Value| face_comp(o).is_some() || face_html(o).is_some() || ((has(o, "heroSrc") || has(o, "boardSrc")) && !thumb_only(o));
-        let has_back = |o: &Value| has_media(o) && (has(o, "viewport") || has(o, "case") || (has(o, "boardSrc") && has(o, "heroSrc")));
-        let options = &self.options;
-        let anatomy = |o: &Value| -> String {
-            let mut rows: Vec<String> = Vec::new();
-            if let Some(t) = get(o, "thesis").filter(|v| crate::staleness::js_truthy(v)) {
-                rows.push(format!("<p class=\"thesis\">{}</p>", esc(t)));
-            }
-            let mut id_bits: Vec<String> = Vec::new();
-            if let Some(p) = o.get("palette").and_then(|p| p.as_array()).filter(|p| !p.is_empty()) {
-                let sw: String = p.iter().take(6).map(|c| format!("<i style=\"background:{}\" title=\"{}\"></i>", esc(c), esc(c))).collect();
-                id_bits.push(format!("<span class=\"swatches\">{}</span>", sw));
-            }
-            if let Some(m) = o.get("materials").and_then(|p| p.as_array()).filter(|p| !p.is_empty()) {
-                id_bits.push(m.iter().take(4).map(|x| format!("<span class=\"tag\">{}</span>", esc(x))).collect::<Vec<_>>().join(""));
-            }
-            if !id_bits.is_empty() {
-                rows.push(format!("<div class=\"identity\">{}</div>", id_bits.join("")));
-            }
-            if let Some(raised) = o.get("raised").and_then(|r| r.as_array()).filter(|r| !r.is_empty()) {
-                let name_of = |id: Option<&Value>| -> String {
-                    let found = id.and_then(|i| options.iter().find(|x| x.get("id") == Some(i)));
-                    match found.and_then(|f| str_of(f, "label")) {
-                        Some(l) => l,
-                        None => match id {
-                            None | Some(Value::Null) => String::new(),
-                            Some(v) => js_str(v),
-                        },
-                    }
-                };
-                let raise_lines: Vec<String> = raised
-                    .iter()
-                    .take(6)
-                    .map(|r| {
-                        let text = get(r, "raise").filter(|v| crate::staleness::js_truthy(v)).or_else(|| get(r, "kept").filter(|v| crate::staleness::js_truthy(v)));
-                        format!("<p class=\"raise\"><span class=\"fact-label\">From {}</span>{}</p>", esc_s(&name_of(r.get("from"))), text.map(esc).unwrap_or_default())
-                    })
-                    .collect();
-                let raises_head = |count: usize| -> String {
-                    format!(
-                        "<div class=\"raises-head\"><span class=\"fact-label\">Improved by Impeccable's worlds</span>{}</div>",
-                        if count > 1 { format!("<span class=\"raises-count\" data-raises-count>1/{}</span>", count) } else { String::new() }
-                    )
-                };
-                if raise_lines.len() > 1 {
-                    rows.push(format!(
-                        "<div class=\"raises raises-cycle\" role=\"button\" tabindex=\"0\" title=\"Click or press Enter for the next improvement\" aria-label=\"How Impeccable's worlds improved this direction; activate to see the next improvement\">\n              {}\n              {}\n              <span class=\"sr-live\" aria-live=\"polite\"></span>\n            </div>",
-                        raises_head(raise_lines.len()),
-                        raise_lines.join("")
-                    ));
-                } else {
-                    rows.push(format!("<div class=\"raises\">{}{}</div>", raises_head(1), raise_lines[0]));
-                }
-            }
-            if thumb_only(o) {
-                let src = str_of(o, "heroSrc").or_else(|| str_of(o, "boardSrc")).unwrap_or_default();
-                rows.push(format!("<figure class=\"inspo\" title=\"Inspiration: the world this direction draws from. Your page will not look like this image.\"><img src=\"{}\" alt=\"\"><figcaption>inspired by</figcaption></figure>", esc_s(&src)));
-            }
-            if has_media(o) {
-                rows.push(fact("Risk", o.get("risk"), "clamp"));
-            } else {
-                rows.push(fact("First viewport", o.get("viewport"), ""));
-                rows.push(fact("The case", o.get("case"), ""));
-                rows.push(fact("Kept", o.get("kept"), ""));
-                rows.push(fact("Risk", o.get("risk"), ""));
-            }
-            if !has(o, "thesis") && has(o, "body") {
-                rows.push(format!("<p class=\"detail\">{}</p>", esc(o.get("body").unwrap())));
-            } else if has(o, "body") && has(o, "thesis") && !has_back(o) {
-                rows.push(format!("<p class=\"detail more\">{}</p>", esc(o.get("body").unwrap())));
-            }
-            rows.join("\n            ")
-        };
-        let back_facts = |o: &Value| -> String {
-            let parts = [
-                fact("First viewport", o.get("viewport"), ""),
-                fact("The case", o.get("case"), ""),
-                fact("Kept", o.get("kept"), ""),
-                fact("Risk", o.get("risk"), ""),
-                if has(o, "body") && has(o, "thesis") { format!("<p class=\"detail more\">{}</p>", esc(o.get("body").unwrap())) } else { String::new() },
-            ];
-            parts.iter().filter(|p| !p.is_empty()).cloned().collect::<Vec<_>>().join("\n            ")
-        };
-        let media = |o: &Value| -> String {
-            let inspiration_src = str_of(o, "heroSrc").or_else(|| str_of(o, "boardSrc"));
-            let inspiration = match &inspiration_src {
-                Some(src) => format!("<figure class=\"pip\" title=\"Inspiration: the world this direction draws from. Your page will not look like this image.\">\n              <img src=\"{}\" alt=\"\">\n              <figcaption>inspiration</figcaption>\n            </figure>", esc_s(src)),
-                None => String::new(),
-            };
-            let details = if has_back(o) { flip_chip("Details") } else { String::new() };
-            if thumb_only(o) {
-                return String::new();
-            }
-            if face_comp(o).is_some() {
-                let text_only_facts = back_facts(o);
-                return format!(
-                    "<div class=\"media comp-pending\" data-comp=\"{}\">\n            <div class=\"shimmer\"><span class=\"comp-note\">rendering&hellip;</span></div>\n            <img class=\"comp\" alt=\"\" hidden>\n            {}\n            <template class=\"text-only-facts\">{}</template>\n            <div class=\"chips\">{}{}</div>\n          </div>",
-                    esc_s(&str_of(o, "compSrc").unwrap_or_default()),
-                    inspiration,
-                    text_only_facts,
-                    expand_chip,
-                    details
-                );
-            }
-            if let Some(src) = face_html(o) {
-                let (fw, fh) = sketch_frame(o);
-                let portrait = if f64::from(fh) > f64::from(fw) * 1.05 { " portrait" } else { "" };
-                return format!(
-                    "<div class=\"media html html-pending{}\" data-html=\"{}\" data-frame-w=\"{}\" style=\"aspect-ratio: {} / {}\">\n            <div class=\"shimmer\"><span class=\"comp-note\">sketching&hellip;</span></div>\n            <div class=\"sketch-frame\"><iframe sandbox=\"allow-scripts\" tabindex=\"-1\" aria-hidden=\"true\" title=\"Sketch\" style=\"width:{}px;height:{}px\"></iframe></div>\n            {}\n            <p class=\"media-label\">sketch</p>\n            <div class=\"chips\">{}{}</div>\n          </div>",
-                    portrait,
-                    esc_s(&src),
-                    fw,
-                    fw,
-                    fh,
-                    fw,
-                    fh,
-                    inspiration,
-                    expand_chip,
-                    details
-                );
-            }
-            if has(o, "heroSrc") || has(o, "boardSrc") {
-                return format!(
-                    "<div class=\"media\" title=\"Inspiration: the world this direction draws from. Your page will not look like this image.\">\n            <img src=\"{}\" alt=\"\">\n            <p class=\"media-label\">inspiration</p>\n            <div class=\"chips\">{}{}</div>\n          </div>",
-                    esc_s(&str_of(o, "heroSrc").or_else(|| str_of(o, "boardSrc")).unwrap_or_default()),
-                    expand_chip,
-                    details
-                );
-            }
-            String::new()
-        };
+        let icon = |path: &str| format!("<svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><path d=\"{}\"/></svg>", path);
+        // A code-led round declares each comp as a reserve nobody fills, so
+        // the comp is never the picture there.
+        let code_led = self.build_path_default.as_ref().map(|b| b.0 == "code").unwrap_or(false);
         let num_of = |v: Option<&Value>| -> f64 {
             match v {
                 None | Some(Value::Null) => 0.0,
@@ -2449,12 +2923,9 @@ impl ServerState {
                 Some(_) => f64::NAN,
             }
         };
-        let wire = |o: &Value| -> String {
+        let wire = |o: &Value, label: &str| -> String {
             let Some(frame) = get(o, "wireframe").filter(|v| crate::staleness::js_truthy(v)) else { return String::new() };
             let Some(regions) = frame.get("regions").and_then(|r| r.as_array()).filter(|r| !r.is_empty()) else { return String::new() };
-            if !media(o).is_empty() || demoted(o) {
-                return String::new();
-            }
             let cols_n = num_of(frame.get("cols"));
             let cols = if cols_n > 0.0 { cols_n } else { 12.0 };
             let rows_n = num_of(frame.get("rows"));
@@ -2479,66 +2950,56 @@ impl ServerState {
                     )
                 })
                 .collect();
-            format!("<div class=\"media wire\" role=\"img\" aria-label=\"Layout schematic\">\n            <div class=\"wire-field\">{}</div>\n            <p class=\"media-label\">layout</p>\n          </div>", cells)
+            format!("<div class=\"pic wire\" role=\"img\" aria-label=\"Layout of {}\"><div class=\"wire-field\">{}</div></div>", label, cells)
         };
-        let choose_label = |o: &Value| if truthy(o, "isCanon") { "Play it straight" } else if demoted(o) { "Adopt anyway" } else { "Build this" };
-        let cards: Vec<String> = options
+        // The best picture a card has: its comp, else its sketch, else its
+        // layout, else the catalog art it draws from, which says so under it.
+        // Nothing is laid over any of them.
+        let picture = |o: &Value, label: &str| -> String {
+            let inspiration = str_of(o, "heroSrc").or_else(|| str_of(o, "boardSrc"));
+            if let Some(src) = str_of(o, "compSrc").filter(|_| !code_led) {
+                return format!(
+                    "<div class=\"pic comp pending\" data-comp=\"{}\"{}><span class=\"wait\">Drawing…</span><img class=\"comp\" alt=\"\" hidden></div>",
+                    esc_s(&src),
+                    inspiration.map(|i| format!(" data-inspo=\"{}\"", esc_s(&i))).unwrap_or_default()
+                );
+            }
+            if let Some(src) = str_of(o, "htmlSrc") {
+                let (fw, fh) = sketch_frame(o);
+                let portrait = if f64::from(fh) > f64::from(fw) * 1.05 { " portrait" } else { "" };
+                return format!(
+                    "<div class=\"pic html pending{portrait}\" data-html=\"{}\" data-frame-w=\"{fw}\" data-frame-h=\"{fh}\" style=\"aspect-ratio: {fw} / {fh}\"><span class=\"wait\">Drawing…</span><iframe sandbox=\"allow-scripts\" tabindex=\"-1\" aria-hidden=\"true\" title=\"Preview of {label}\" style=\"width:{fw}px;height:{fh}px\"></iframe></div>",
+                    esc_s(&src)
+                );
+            }
+            let layout = wire(o, label);
+            if !layout.is_empty() {
+                return layout;
+            }
+            match inspiration {
+                Some(src) => format!("<div class=\"pic inspo\"><img src=\"{}\" alt=\"\"></div>\n      <p class=\"cap\">Inspiration, not your page</p>", esc_s(&src)),
+                None => String::new(),
+            }
+        };
+        // Declined options stay answerable on the server; the page does not draw them.
+        let cards: Vec<String> = self
+            .options
             .iter()
-            .enumerate()
-            .map(|(index, o)| {
-                let media_html = media(o);
-                let wire_html = if media_html.is_empty() { wire(o) } else { String::new() };
-                let media_or_wire = if !media_html.is_empty() { media_html.clone() } else { wire_html.clone() };
-                let id_esc = esc(o.get("id").unwrap_or(&Value::Null));
-                let kicker = if has(o, "kicker") {
-                    format!("<span class=\"kicker\">{}</span>", esc(o.get("kicker").unwrap()))
-                } else if demoted(o) {
-                    "<span class=\"kicker declined-k\">Declined</span>".to_string()
-                } else if truthy(o, "isCanon") {
-                    "<span class=\"kicker standing\">The standing door</span>".to_string()
-                } else {
-                    String::new()
-                };
-                let label_esc = esc(o.get("label").unwrap_or(&Value::Null));
-                let back = if has_back(o) {
-                    let board = str_of(o, "boardSrc");
-                    format!(
-                        "<div class=\"face back{}\">\n          {}\n          <div class=\"body back-body\">\n            {}\n            {}\n            <button class=\"choose\" data-id=\"{}\">{}</button>\n          </div>\n        </div>",
-                        if index == 0 { " lead" } else { "" },
-                        match &board {
-                            Some(b) => format!("<div class=\"media back-media\">\n            <img src=\"{}\" alt=\"\">\n            <div class=\"chips\">{}{}</div>\n          </div>", esc_s(b), expand_chip, flip_chip("Front")),
-                            None => format!("<div class=\"back-head\"><p class=\"tier\">The full read &middot; {}</p>{}</div>", label_esc, flip_chip("Front")),
-                        },
-                        if board.is_some() { format!("<p class=\"tier\">The full read &middot; {}</p>", label_esc) } else { String::new() },
-                        back_facts(o),
-                        id_esc,
-                        choose_label(o)
-                    )
-                } else {
-                    String::new()
-                };
+            .filter(|o| o.get("verdict").and_then(|v| v.as_str()) != Some("declined"))
+            .map(|o| {
+                let id = esc(o.get("id").unwrap_or(&Value::Null));
+                let label = esc(o.get("label").unwrap_or(&Value::Null));
+                let thesis = get(o, "thesis").filter(|v| crate::staleness::js_truthy(v)).or_else(|| get(o, "body").filter(|v| crate::staleness::js_truthy(v))).map(esc).unwrap_or_default();
+                let pic = picture(o, &label);
+                let larger = if pic.is_empty() { String::new() } else { format!("<button type=\"button\" class=\"btn bare small larger\" aria-label=\"See {label} larger\">{}<span>Larger</span></button>", icon("M4 9V4h5M20 15v5h-5M20 9V4h-5M4 15v5h5")) };
                 format!(
-                    "\n    <article class=\"card{}{}\" style=\"--fan:{};--deal:{}ms\" data-id=\"{}\"{}>\n      <div class=\"card-inner\">\n        <div class=\"face front{}{}\">\n          {}\n          {}\n          <div class=\"body\">\n            {}\n            <h2>{}</h2>\n            {}\n            <button class=\"choose\" data-id=\"{}\">{}</button>\n          </div>\n        </div>\n        {}\n      </div>\n    </article>",
-                    if truthy(o, "isCanon") { " canon" } else { "" },
-                    if demoted(o) { " declined" } else { "" },
-                    if index == 0 { "0deg" } else if index % 2 == 1 { "1.4deg" } else { "-1.2deg" },
-                    index * 90,
-                    id_esc,
-                    if code_led && has(o, "compSrc") && !demoted(o) { format!(" data-comp-slot=\"{}\"", esc_s(&str_of(o, "compSrc").unwrap_or_default())) } else { String::new() },
-                    if index == 0 { " lead" } else { "" },
-                    if media_or_wire.is_empty() { " text-only" } else { "" },
-                    kicker,
-                    media_or_wire,
-                    if has(o, "lineage") { format!("<p class=\"tier\">{}</p>", esc(o.get("lineage").unwrap())) } else { String::new() },
-                    label_esc,
-                    anatomy(o),
-                    id_esc,
-                    choose_label(o),
-                    back
+                    "\n    <article class=\"card{canon}\" data-id=\"{id}\">\n      {pic}\n      <div class=\"head\"><h2>{label}</h2>{larger}</div>\n      <div class=\"body\">\n        <div class=\"face rest\"><p class=\"thesis\">{thesis}</p><div class=\"acts\"><button type=\"button\" class=\"btn primary choose\" data-id=\"{id}\">Build this one</button><button type=\"button\" class=\"btn bare change\">{change}<span>Change it</span></button></div></div>\n        <form class=\"face form off\" autocomplete=\"off\" inert><input class=\"field what\" type=\"text\" placeholder=\"What should change? Like “calmer colors”\" aria-label=\"What should change in {label}?\"><div class=\"acts\"><button type=\"submit\" class=\"btn primary send\">Build with this change</button><button type=\"button\" class=\"btn bare back\">{back}<span>Back</span></button></div></form>\n      </div>\n    </article>",
+                    canon = if truthy(o, "isCanon") { " canon" } else { "" },
+                    change = icon("M4 20h4L19 9l-4-4L4 16v4zM13 7l4 4"),
+                    back = icon("M15 6l-6 6 6 6"),
                 )
             })
             .collect();
-        let cards_html = cards.join("\n");
         let payload = &self.payload;
         let title_default = |d: &str| -> String {
             match get(payload, "title").filter(|v| crate::staleness::js_truthy(v)) {
@@ -2546,70 +3007,38 @@ impl ServerState {
                 None => esc_s(d),
             }
         };
-        let toggle = build_path.as_ref().map(|b| b.1).unwrap_or(false);
-        let bp_confirm = if toggle {
-            "<div id=\"bp-confirm\" role=\"dialog\" aria-modal=\"true\" aria-labelledby=\"bp-confirm-title\" hidden>\n  <div class=\"bp-confirm-panel\">\n    <h2 id=\"bp-confirm-title\">Flip to comp-first?</h2>\n    <p>The agent starts rendering a comp for every open card right away, about a minute or two per card on your image provider, and the images land on the cards as they finish. This flip binds this session only.</p>\n    <div class=\"bp-confirm-actions\">\n      <button type=\"button\" class=\"bp-confirm-go\" data-confirm>Render comps</button>\n      <button type=\"button\" class=\"bp-confirm-stay\" data-cancel>Keep code-first</button>\n    </div>\n  </div>\n</div>".to_string()
-        } else {
-            String::new()
-        };
-        let bp_switch = if toggle {
-            format!("<div id=\"build-path\" data-default=\"{}\">\n        <div class=\"bp-switch\" role=\"radiogroup\" aria-label=\"Build path\">\n          <button type=\"button\" class=\"bp-opt\" data-bp=\"comp\" role=\"radio\" aria-checked=\"false\">Comp first</button>\n          <button type=\"button\" class=\"bp-opt\" data-bp=\"code\" role=\"radio\" aria-checked=\"false\">Code first</button>\n        </div>\n        <p class=\"bp-note\" data-bp-note></p>\n      </div>", build_path.as_ref().unwrap().0)
-        } else {
-            String::new()
-        };
-        let question = match get(payload, "question").filter(|v| crate::staleness::js_truthy(v)) {
-            Some(q) => format!("<p class=\"question\">{}</p>", esc(q)),
-            None => String::new(),
-        };
-        let steer = if truthy(payload, "steer") { "<input id=\"steer\" placeholder=\"Optional steer: what should be different or kept?\">" } else { "" };
-        let reroll_footer = if truthy(payload, "reroll") {
-            let die = "<svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><rect x=\"3\" y=\"3\" width=\"18\" height=\"18\" rx=\"4\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.6\"/><circle cx=\"8.4\" cy=\"8.4\" r=\"1.5\" fill=\"currentColor\"/><circle cx=\"15.6\" cy=\"8.4\" r=\"1.5\" fill=\"currentColor\"/><circle cx=\"8.4\" cy=\"15.6\" r=\"1.5\" fill=\"currentColor\"/><circle cx=\"15.6\" cy=\"15.6\" r=\"1.5\" fill=\"currentColor\"/><circle cx=\"12\" cy=\"12\" r=\"1.5\" fill=\"currentColor\"/></svg>";
-            let registers: Vec<&str> = payload
-                .get("reroll")
-                .and_then(|r| r.get("registers"))
-                .and_then(|r| r.as_array())
-                .map(|a| a.iter().filter_map(|v| v.as_str()).filter(|s| *s == "safer" || *s == "bolder").collect())
-                .unwrap_or_default();
-            let safer = if registers.contains(&"safer") { "<button class=\"reroll-btn\" id=\"reroll-safer\" title=\"Deal the familiar register: conventional grounded directions plus the category standard against named competitors\"><span>&larr; Safer hand</span></button>" } else { "" };
-            let bolder = if registers.contains(&"bolder") { "<button class=\"reroll-btn\" id=\"reroll-bolder\" title=\"Deal foreign forms only, at full commitment\"><span>Bolder hand &rarr;</span></button>" } else { "" };
-            format!("{}<button class=\"reroll-btn\" id=\"reroll\">{}<span>Re-roll</span></button>{}", safer, die, bolder)
-        } else {
-            String::new()
-        };
-        let canon = if truthy(payload, "canon") && !truthy(payload, "canonCard") {
-            "<button id=\"canon\" title=\"Skip the roll: build the page this category ships, executed impeccably\">Play it straight</button>"
-        } else {
-            ""
-        };
+        let question = get(payload, "question").filter(|v| crate::staleness::js_truthy(v)).map(esc).unwrap_or_default();
+        // The row under the cards, drawn only as far as the round allows.
+        let mut ask: Vec<&str> = Vec::new();
+        if truthy(payload, "reroll") {
+            ask.push("<button type=\"button\" class=\"btn solid\" id=\"reroll\">Show me three more</button>");
+            if truthy(payload, "steer") {
+                ask.push("<textarea id=\"steer\" class=\"field\" rows=\"1\" placeholder=\"Or describe three different ones, like “calmer” or “bolder”\" aria-label=\"Or describe three different ones, like “calmer” or “bolder”\"></textarea>");
+                ask.push("<button type=\"submit\" class=\"btn solid send\">Send</button>");
+            }
+        }
+        if truthy(payload, "canon") && !truthy(payload, "canonCard") {
+            ask.push("<button type=\"button\" class=\"btn bare\" id=\"canon\">Build the usual instead</button>");
+        }
+        let ask = if ask.is_empty() { String::new() } else { format!("<form id=\"ask\" autocomplete=\"off\">\n    {}\n  </form>", ask.join("\n    ")) };
         let followup = if payload.get("followup") == Some(&Value::Bool(true)) && self.detached_key.is_some() { "true" } else { "false" };
         let beat = if waiting && wait_budget_ms <= 0.0 { "" } else { "beat();" };
-        let await_next = if waiting { format!("awaitNextRound(false, {});", crate::util::js_number_to_string(wait_budget_ms)) } else { String::new() };
+        let await_next = if waiting { format!("awaitNextRound('', {});", crate::util::js_number_to_string(wait_budget_ms)) } else { String::new() };
         // JS: const KEY = ${JSON.stringify(detachedKey || '')};
         let key_json = serde_json::to_string(self.detached_key.as_deref().unwrap_or("")).unwrap_or_else(|_| "\"\"".into());
-        let subs: [(&str, String); 15] = [
-            ("@@1@@", title_default("impeccable · decision")),
-            ("@@2@@", expand_chip.to_string()),
-            ("@@3@@", bp_confirm),
-            ("@@4@@", title_default("Choose a direction")),
-            ("@@5@@", bp_switch),
-            ("@@6@@", question),
-            ("@@7@@", cards_html),
-            ("@@8@@", steer.to_string()),
-            ("@@9@@", reroll_footer),
-            ("@@10@@", canon.to_string()),
-            ("@@11@@", followup.to_string()),
-            ("@@12@@", beat.to_string()),
-            ("@@13@@", crate::util::js_number_to_string(self.idle_grace_ms)),
-            ("@@14@@", await_next),
-            ("@@15@@", key_json),
-        ];
-        let mut html = PAGE.to_string();
-        // Replace higher numbers first so @@1@@ does not clobber @@10@@..@@15@@.
-        for (k, v) in subs.iter().rev() {
-            html = html.replace(k, v);
-        }
         let _ = (utf16_len(""), iso_now());
-        html
+        crate::question_page::render(&[
+            ("doc_title", &title_default("Impeccable")),
+            ("title", &title_default("Pick a look")),
+            ("question", &question),
+            ("cards", &cards.join("\n")),
+            ("ask", &ask),
+            ("followup", followup),
+            ("key", &key_json),
+            ("beat", beat),
+            ("idle_grace_ms", &crate::util::js_number_to_string(self.idle_grace_ms)),
+            ("await_next", &await_next),
+        ])
     }
 }
 
@@ -2636,42 +3065,196 @@ mod tests {
         }
     }
 
+    /// The page one round serves, as the browser receives it.
+    fn drawn(payload: Value) -> String {
+        let mut st = ServerState::new("/nowhere".into(), "/nowhere/.impeccable/questions".into(), Some("pk".into()), 600000.0);
+        st.load_round(&payload.to_string()).unwrap();
+        st.page(false)
+    }
+
+    /// The cards a page draws, in order: (data-id, the card's HTML).
+    fn drawn_cards(html: &str) -> Vec<(String, String)> {
+        let row = html.split("<div id=\"row\">").nth(1).unwrap().split("</main>").next().unwrap();
+        row.split("<article class=\"card")
+            .skip(1)
+            .map(|c| {
+                let card = c.split("</article>").next().unwrap();
+                let id = card.split("data-id=\"").nth(1).unwrap().split('"').next().unwrap();
+                (id.to_string(), card.to_string())
+            })
+            .collect()
+    }
+
+    /// Catches help serving a round: reading the payload from stdin, writing
+    /// round state, or opening a browser (#1887).
+    #[test]
+    fn help_prints_usage_and_serves_nothing() {
+        let root = std::env::temp_dir().join(format!("impeccable-question-help-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("p.json"), r#"{"options":[{"id":"a","label":"A"}]}"#).unwrap();
+        let env = Env::from([("IMPECCABLE_QUESTION_FORCE".into(), "1".into()), ("HOME".into(), root.to_string_lossy().into_owned())]);
+        let run_with = |args: &[&str]| {
+            let (mut io, cap) = Io::captured("", root.clone(), env.clone());
+            let code = run(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>(), &mut io);
+            let out = String::from_utf8(cap.stdout.borrow().clone()).unwrap();
+            (code, out)
+        };
+        for args in [&["--help"][..], &["-h"][..], &["--start", "--payload", "p.json", "--help"][..], &["--payload", "p.json", "--no-open", "-h"][..]] {
+            let (code, out) = run_with(args);
+            assert_eq!(code, 0, "{args:?}: {out}");
+            assert!(out.starts_with("Usage: impeccable serve-question "), "{args:?}: {out}");
+            assert!(!root.join(".impeccable").exists(), "{args:?} wrote state");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn question_page_uses_system_fonts_and_inline_branding() {
-        assert!(!PAGE.contains("fonts.googleapis.com"));
-        assert!(!PAGE.contains("fonts.gstatic.com"));
-        assert!(!PAGE.contains("@font-face"));
-        assert!(!PAGE.contains("/fonts/"));
-        assert!(PAGE.contains("--ks-font: system-ui,"));
-        assert!(PAGE.contains("aria-label=\"Impeccable\""));
-        assert!(PAGE.contains("color-scheme: light"));
+        let page = drawn(json!({ "options": [{ "id": "a", "label": "A" }] }));
+        for gone in ["fonts.googleapis.com", "fonts.gstatic.com", "@font-face", "/fonts/"] {
+            assert!(!page.contains(gone), "{gone}");
+        }
+        assert!(page.contains("--ks-font: system-ui,"));
+        assert!(page.contains("aria-label=\"Impeccable\""));
+        assert!(page.contains("color-scheme: light"));
     }
 
     #[test]
     fn question_page_follows_system_theme_for_chrome_only() {
-        assert!(PAGE.contains("@media (prefers-color-scheme: dark)"));
-        assert!(PAGE.contains("color-scheme: dark"));
-        assert!(PAGE.contains("--review-media-paper"));
+        let page = drawn(json!({ "options": [{ "id": "a", "label": "A" }] }));
+        assert!(page.contains("@media (prefers-color-scheme: dark)"));
+        assert!(page.contains("color-scheme: dark"));
+        assert!(page.contains("--review-media-paper"));
     }
 
-    // Issue #1054: WKWebView in-app browsers can flatten the card's 3D context
-    // and ignore backface-visibility, painting the back face mirrored over the
-    // front. The visible face is chosen by an opacity swap instead, driven by
-    // the turn's computed angle rather than a timer, so a flip reversed
-    // mid-turn still swaps at edge-on.
+    // Catches (walked): a long card title (white-space: nowrap) widening .card's implicit grid column past its 1fr track,
+    // stretching that card's .pic taller/wider than its neighbors and pushing .larger into the adjacent column.
     #[test]
-    fn card_flip_does_not_depend_on_backface_visibility() {
-        assert!(!PAGE.contains("backface-visibility: hidden"));
-        assert!(PAGE.contains(".face.back { opacity: 0; }"));
-        assert!(PAGE.contains(".card[data-face=\"back\"] .face.back { opacity: 1; }"));
-        assert!(PAGE.contains(".card[data-face=\"back\"] .face.front { opacity: 0; }"));
-        assert!(!PAGE.contains(".face.front, .face.back { transition"), "no timed swap: a reversed flip shortens the turn");
-        assert!(!PAGE.contains(".card.flipped .face.back { opacity"), "the flipped class is the target, not the shown face");
-        // The swap reads the real rotation each frame of the turn.
-        assert!(PAGE.contains("new DOMMatrixReadOnly(t).m11 < 0 ? 'back' : 'front'"));
-        assert!(PAGE.contains("card.classList.toggle('flipped');\n    syncFace(card);"));
-        assert!(PAGE.contains("card.classList.remove('flipped'); syncFace(card);"));
-        assert!(PAGE.contains("@media (prefers-reduced-motion: reduce) { .card-inner { transition: none; } }"));
+    fn question_page_constrains_card_subgrid_column_against_long_titles() {
+        let page = drawn(json!({ "options": [{ "id": "a", "label": "International Airport Sign System & Counter Board" }] }));
+        assert!(page.contains(".card { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: subgrid;"));
+        assert!(page.contains(".head { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-width: 0;"));
+        assert!(page.contains(".larger { flex: none; margin-right: -10px; }"));
+    }
+
+    // REN-3035: the page is for someone choosing a look, not reading the
+    // agent's working. A round written for the older page (kicker, lineage,
+    // palette, risk, raises, verdicts, registers, the build-path switch) draws
+    // as a picture, a name, one sentence and one filled button per card.
+    #[test]
+    fn an_old_style_round_draws_as_plain_cards() {
+        let page = drawn(json!({
+            "title": "Choose the visual world",
+            "question": "The roll assigned The Producer's Label.",
+            "options": [
+                {
+                    "id": "assigned", "kind": "assigned", "label": "The Producer's Label", "kicker": "THE ROLL",
+                    "lineage": "Lithographed tinned-fish labels", "thesis": "Each issue is packed like a tin.",
+                    "palette": ["#E3A92B", "#15224A"], "materials": ["offset litho"], "viewport": "A full-width label.",
+                    "risk": "Tips into vintage costume.", "case": "Readers know tins.", "kept": "Ink count.",
+                    "raised": [{ "from": "challenger-harbour", "raise": "Strict ink count." }],
+                    "html": ".impeccable/mocks/decision/assigned.html", "comp": ".impeccable/mocks/decision/assigned.png"
+                },
+                { "id": "challenger-harbour", "kind": "challenger", "catalogId": "harbour", "label": "Two-Ink Harbour Litho", "verdict": "declined", "thesis": "One lithographed nocturne.", "hero": "https://cards.test/harbour-hero.webp" },
+                { "id": "challenger-combo", "kind": "challenger", "catalogId": "combo", "label": "Double-Feature One-Sheet", "verdict": "competitive", "body": "Billed like a double feature.", "hero": "https://cards.test/combo-hero.webp" }
+            ],
+            "reroll": { "registers": ["safer", "bolder"] },
+            "buildPath": { "value": "code", "toggle": true },
+            "canon": true,
+            "canonCard": { "kind": "canon", "label": "The category standard", "thesis": "An indie magazine shop front." },
+            "steer": true
+        }));
+        let cards = drawn_cards(&page);
+        assert_eq!(cards.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["assigned", "challenger-combo", "canon"], "a declined option is not drawn; the usual comes last");
+        assert!(page.contains("<article class=\"card canon\" data-id=\"canon\">"));
+        assert!(!page.contains("Two-Ink Harbour Litho") && !page.contains("harbour-hero"));
+        for (id, card) in &cards {
+            assert_eq!(card.matches("class=\"btn primary choose\"").count(), 1, "{id}: one filled button");
+            assert!(card.contains(&format!("class=\"btn primary choose\" data-id=\"{id}\">Build this one</button>")), "{id}");
+            assert_eq!(card.matches("<h2>").count(), 1, "{id}");
+            assert_eq!(card.matches("<p class=\"thesis\">").count(), 1, "{id}");
+            assert!(card.contains("Change it") && card.contains("Build with this change") && card.contains("What should change? Like “calmer colors”"), "{id}");
+        }
+        assert!(cards[0].1.contains("<h2>The Producer's Label</h2>") && cards[0].1.contains("<p class=\"thesis\">Each issue is packed like a tin.</p>"));
+        assert!(cards[1].1.contains("<p class=\"thesis\">Billed like a double feature.</p>"), "body stands in for a missing thesis");
+        // A code-led round's comp is a reserve nobody fills, so the sketch is the picture.
+        assert!(cards[0].1.contains("data-html=\"/sketch/0\"") && !cards[0].1.contains("data-comp"));
+        // A card with only catalog art says what that picture is, under it.
+        assert!(cards[1].1.contains("combo-hero.webp") && cards[1].1.contains("<p class=\"cap\">Inspiration, not your page</p>"));
+        assert!(!cards[2].1.contains("class=\"pic") && !cards[2].1.contains("Larger"), "no picture, nothing to enlarge");
+        for gone in [
+            "THE ROLL", "Lithographed", "#E3A92B", "offset litho", "A full-width label.", "Tips into vintage costume.", "Readers know tins.", "Ink count", "Improved by", "kicker", "Adopt anyway", "Play it straight",
+            "standing door", "Safer hand", "Bolder hand", "reroll-safer", "reroll-bolder", "Re-roll", "Comp first", "Code first", "build-path", "bp-confirm", "Details", "class=\"chip", "lightbox", "shimmer", "\u{2014}",
+        ] {
+            assert!(!page.contains(gone), "still on the page: {gone}");
+        }
+        assert!(page.contains("<h1 id=\"title\" tabindex=\"-1\">Choose the visual world</h1>"));
+        assert!(page.contains("<p id=\"sub\" class=\"question\">The roll assigned The Producer's Label.</p>"));
+        assert!(page.contains("id=\"reroll\">Show me three more</button>"));
+        assert!(page.contains("id=\"steer\"") && page.contains("placeholder=\"Or describe three different ones, like “calmer” or “bolder”\""));
+        assert!(!page.contains(" id=\"canon\""), "the usual is a card here, not a button");
+    }
+
+    #[test]
+    fn the_bottom_row_draws_only_what_the_round_allows() {
+        let bare = drawn(json!({ "options": [{ "id": "a", "label": "A <b>" }] }));
+        assert!(bare.contains("<title>Impeccable</title>") && bare.contains(">Pick a look</h1>"));
+        assert!(bare.contains("<h2>A &lt;b&gt;</h2>"));
+        for absent in ["id=\"ask\"", "id=\"reroll\"", "id=\"steer\"", "id=\"canon\""] {
+            assert!(!bare.contains(absent), "{absent}");
+        }
+        // Words with nowhere to go are not asked for.
+        assert!(!drawn(json!({ "options": [{ "id": "a" }], "steer": true })).contains("id=\"steer\""));
+        let more = drawn(json!({ "options": [{ "id": "a" }], "reroll": true }));
+        assert!(more.contains("id=\"reroll\"") && !more.contains("id=\"steer\""));
+        let usual = drawn(json!({ "options": [{ "id": "a" }], "canon": true }));
+        assert!(usual.contains("id=\"canon\">Build the usual instead</button>") && !usual.contains("id=\"reroll\""));
+    }
+
+    #[test]
+    fn a_card_draws_its_best_picture_and_nothing_over_it() {
+        let wire = json!({ "regions": [{ "label": "rail", "x": 0, "y": 0, "w": 3, "h": 10, "accent": true }] });
+        let page = drawn(json!({ "options": [
+            { "id": "comp", "label": "Comp", "comp": "c.png", "html": "c.html", "wireframe": wire, "hero": "https://cards.test/h.webp" },
+            { "id": "sketch", "label": "Sketch", "html": "s.html", "htmlFrame": "390x844", "wireframe": wire, "hero": "https://cards.test/h.webp" },
+            { "id": "wire", "label": "Wire", "wireframe": wire, "hero": "https://cards.test/h.webp" },
+            { "id": "art", "label": "Art", "board": "https://cards.test/b.webp" }
+        ] }));
+        let cards = drawn_cards(&page);
+        let pic = |i: usize| cards[i].1.split("<div class=\"head\">").next().unwrap().to_string();
+        assert!(pic(0).contains("class=\"pic comp pending\" data-comp=\"/img/0\"") && pic(0).contains("data-inspo=\"https://cards.test/h.webp\"") && !pic(0).contains("iframe"));
+        assert!(pic(1).contains("class=\"pic html pending portrait\" data-html=\"/sketch/1\" data-frame-w=\"390\" data-frame-h=\"844\" style=\"aspect-ratio: 390 / 844\""));
+        assert!(pic(1).contains("<iframe sandbox=\"allow-scripts\"") && !pic(1).contains("wire-region"));
+        assert!(pic(2).contains("class=\"pic wire\"") && pic(2).contains("class=\"wire-region accent\" style=\"left:0.00%;top:0.00%;width:25.00%;height:100.00%\"><span>rail</span>") && !pic(2).contains("<img"));
+        assert!(pic(3).contains("class=\"pic inspo\"") && pic(3).contains("<img src=\"https://cards.test/b.webp\""));
+        for (i, card) in cards.iter().enumerate() {
+            assert_eq!(pic(i).matches("Drawing…").count(), usize::from(i < 2), "{}", card.0);
+            assert_eq!(card.1.matches("Inspiration, not your page").count(), usize::from(i == 3), "{}", card.0);
+            assert!(card.1.contains(&format!("aria-label=\"See {} larger\"", ["Comp", "Sketch", "Wire", "Art"][i])), "{}", card.0);
+        }
+    }
+
+    // Payload text is content, never a slot: a label that spells a slot's name
+    // stays as written, and nothing is filled twice.
+    #[test]
+    fn payload_text_is_never_read_as_a_slot() {
+        let page = drawn(json!({ "title": "@@cards@@ @@key@@", "question": "@@ask@@", "options": [{ "id": "@@title@@", "label": "@@theme_css@@", "thesis": "@@beat@@" }], "reroll": true }));
+        assert!(page.contains("<title>@@cards@@ @@key@@</title>"));
+        assert!(page.contains("<p id=\"sub\" class=\"question\">@@ask@@</p>"));
+        assert!(page.contains("<h2>@@theme_css@@</h2>") && page.contains("<p class=\"thesis\">@@beat@@</p>") && page.contains("data-id=\"@@title@@\""));
+        assert_eq!((drawn_cards(&page).len(), page.matches("id=\"reroll\"").count(), page.matches("--review-media-raised:").count()), (1, 1, 1), "nothing is filled twice");
+        assert!(page.contains("const KEY = \"pk\";") && page.contains("const FOLLOWUP = false;") && page.contains("beat();"));
+    }
+
+    #[test]
+    fn a_page_served_mid_wait_resumes_the_wait_it_has_left() {
+        let mut st = ServerState::new("/nowhere".into(), "/nowhere/.impeccable/questions".into(), Some("pk".into()), 600000.0);
+        st.load_round(&json!({ "options": [{ "id": "a" }], "reroll": true, "followup": true }).to_string()).unwrap();
+        assert!(st.page(false).contains("const FOLLOWUP = true;") && !st.page(false).contains("awaitNextRound('', "));
+        st.awaiting_next_since = now_ms() - 700000.0;
+        let late = st.page(true);
+        assert!(late.contains("awaitNextRound('', 0);") && !late.contains("\n  beat();"), "past the deadline the page stalls silent");
     }
 
     fn temp_project(name: &str) -> std::path::PathBuf {
@@ -2809,6 +3392,42 @@ mod tests {
         assert!(!sketch_is_this_hands(&cwd, slot, Some(&old_hand)));
         write_file(&dir.join(slot), b"<p>this round</p>");
         assert!(sketch_is_this_hands(&cwd, slot, Some(&old_hand)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ready_hand_serves_prewritten_sketches_and_comps_immediately() {
+        // Catches Loop-to-decision-page fallback (REN-3035): sketches or comps
+        // already written before `--start` must render immediately under `--ready`
+        // instead of stalling on Drawing... and printing SKETCH STALE / COMP STALE.
+        let dir = temp_project("ready-hand");
+        let cwd = dir.to_string_lossy().into_owned();
+        let qdir = jsp::join(&[&cwd, ".impeccable", "questions"]);
+        std::fs::create_dir_all(&qdir).unwrap();
+        let html_slot = ".impeccable/mocks/decision/lead.html";
+        let comp_slot = ".impeccable/mocks/decision/lead.png";
+        let missing_slot = ".impeccable/mocks/decision/pending.html";
+        write_file(&dir.join(html_slot), b"<p>already written for Loop</p>");
+        write_file(&dir.join(comp_slot), b"png-bytes");
+        let payload = json!({
+            "options": [
+                { "id": "lead", "html": html_slot, "comp": comp_slot },
+                { "id": "pending", "html": missing_slot }
+            ]
+        });
+        // Without --ready, pre-existing files count as stale from an earlier round.
+        let normal = start_hand(&qdir, "k1", &cwd, &payload, &[], None).unwrap();
+        assert!(!sketch_is_this_hands(&cwd, html_slot, Some(&normal)));
+        assert!(!comp_is_this_hands(&cwd, comp_slot, Some(&normal)));
+        // With --ready (even on the same key and digest), pre-existing files count as this hand's;
+        // missing files still wait.
+        let ready = start_hand_ready(&qdir, "k1", &cwd, &payload, &[], None, true).unwrap();
+        assert!(ready.get("pre").and_then(Value::as_object).is_some_and(|p| p.is_empty()));
+        assert!(sketch_is_this_hands(&cwd, html_slot, Some(&ready)));
+        assert!(comp_is_this_hands(&cwd, comp_slot, Some(&ready)));
+        assert!(!sketch_is_this_hands(&cwd, missing_slot, Some(&ready)));
+        assert!(stale_sketches(&cwd, Some(&ready)).is_empty());
+        assert!(stale_comps(&cwd, &[comp_slot.to_string()], Some(&ready)).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3754,6 +4373,18 @@ mod tests {
         assert!(line.ends_with("the image's full file name plus .json (a.png gets a.png.json).\n"));
     }
 
+    // #1788: a timeout means the user is still reading; the agent re-arms
+    // without messaging them.
+    #[test]
+    fn wait_timeout_tells_the_agent_to_rerun_without_messaging_the_user() {
+        let dir = temp_project("wait-timeout");
+        write_state(&dir, &json!({ "pid": std::process::id(), "port": 1, "url": "http://127.0.0.1:1/" }));
+        let (code, out) = run_captured(&dir, &["--wait", "--key", "k1", "--poll", "0"]);
+        assert_eq!(code, 3);
+        assert_eq!(out, "WAITING: no answer yet after 0s; the user is still deciding. Run --wait --key k1 again without messaging them.\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn wait_names_landed_comps_without_a_prompt_sidecar() {
         let dir = temp_project("wait-sidecar");
@@ -3917,6 +4548,131 @@ mod tests {
         std::fs::write(dir.join("round.json"), json!({ "options": [{ "id": "a", "comp": ".impeccable/mocks/comp-a.png" }] }).to_string()).unwrap();
         let (_, out) = run_captured(&dir, &["--update", "--key", "k1", "--payload", "round.json"]);
         assert_eq!(out, "next round delivered; the page reloads itself\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sketch_blocked_image_refs_catches_relative_and_external_media_without_false_positives() {
+        let html = r##"<!doctype html>
+<html>
+<head>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter">
+  <style>
+    @import url("https://fonts.googleapis.com/css2?family=Newsreader");
+    @font-face { font-family: Custom; src: url("https://fonts.gstatic.com/s/inter.woff2"); }
+    /* background: url(commented.png); */
+    .hero { background: url(bg.png) no-repeat; background-image: url("dir/a(1).webp"); }
+    .ret { background-image: image-set("set.png" 1x, "data:image/png;base64,AA==" 2x, type("image/png")); }
+    .svg { filter: url(#grain); content: "see url(copy.png)"; }
+    .ok { background: url(data:image/svg+xml,<svg/>), url(blob:https://example.test/1); }
+  </style>
+</head>
+<body>
+  <!-- <img src="ignored-comment.png"> -->
+  <p>Docs: background: url(body-text.png)</p>
+  <script>const x = '<img src="in-script.png">';</script>
+  <img src="photo.png" srcset="data:image/png;base64,iVBOR, data:image/png;base64,AAAA 2x, hi.png 3x">
+  <img src="DATA:image/png;base64,AAAA">
+  <img src="blob:http://127.0.0.1/abc">
+  <picture><source srcset="https://cdn.example.com/hero.jpg 1x"><img src="https://cdn.example.com/hero.jpg"></picture>
+  <svg><image href="mark.png" /><image xlink:href="legacy.png" /><image href="#inline-sym" /></svg>
+  <video poster="poster.jpg"></video>
+  <input src="btn.png" type="image">
+  <input src="not-image.png" type="text">
+  <div style="background-image: url(&quot;inline.png&quot;); fill: url(#grad)"></div>
+</body>
+</html>"##;
+        let refs = sketch_blocked_image_refs(html);
+        assert_eq!(
+            refs,
+            vec![
+                "bg.png",
+                "dir/a(1).webp",
+                "set.png",
+                "photo.png",
+                "hi.png",
+                "https://cdn.example.com/hero.jpg",
+                "mark.png",
+                "legacy.png",
+                "poster.jpg",
+                "btn.png",
+                "inline.png",
+            ]
+        );
+
+        let line = sketch_blocked_images_line(&[(".impeccable/mocks/decision/a.html".into(), refs)]);
+        assert!(line.starts_with("SKETCH IMAGE BLOCKED:"), "{line}");
+        assert!(line.contains(".impeccable/mocks/decision/a.html (bg.png, dir/a(1).webp, set.png, photo.png, hi.png, +6 more)"), "{line}");
+        assert!(line.contains("img-src data: blob:"), "{line}");
+    }
+
+    #[test]
+    fn update_and_wait_warn_when_declared_sketch_references_blocked_images() {
+        let dir = temp_project("sketch-blocked-media");
+        let state = json!({ "pid": std::process::id(), "port": 1, "url": "http://127.0.0.1:1/" });
+        std::fs::write(dir.join(".impeccable/questions/k1.state.json"), state.to_string()).unwrap();
+        let slot = ".impeccable/mocks/decision/a.html";
+        let payload = json!({
+            "options": [
+                { "id": "a", "html": slot }
+            ]
+        });
+        std::fs::write(dir.join("sketches.json"), payload.to_string()).unwrap();
+
+        // Missing sketch file -> --update stays quiet.
+        let (code, out) = run_captured(&dir, &["--update", "--key", "k1", "--payload", "sketches.json"]);
+        assert_eq!(code, 0, "{out}");
+        assert!(!out.contains("SKETCH IMAGE BLOCKED"), "{out}");
+
+        // Sketch written after --update with a relative image -> --wait warns with file and ref.
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        write_file(&dir.join(slot), b"<!doctype html><html><body><img src=\"pic.png\"></body></html>");
+        let (code, out) = run_captured(&dir, &["--wait", "--key", "k1", "--poll", "1"]);
+        assert_eq!(code, 3, "{out}");
+        assert!(out.contains("SKETCH IMAGE BLOCKED:"), "{out}");
+        assert!(out.contains(".impeccable/mocks/decision/a.html (pic.png)"), "{out}");
+
+        // Pre-existing broken sketch on --update warns immediately.
+        let (code, out) = run_captured(&dir, &["--update", "--key", "k1", "--payload", "sketches.json"]);
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("SKETCH IMAGE BLOCKED:"), "{out}");
+        assert!(out.contains(".impeccable/mocks/decision/a.html (pic.png)"), "{out}");
+
+        // Rewriting with an inline data: URL clears the warning on --wait.
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        write_file(&dir.join(slot), b"<!doctype html><html><body><img src=\"data:image/png;base64,AAAA\"></body></html>");
+        let (code, out) = run_captured(&dir, &["--wait", "--key", "k1", "--poll", "1"]);
+        assert_eq!(code, 3, "{out}");
+        assert!(!out.contains("SKETCH IMAGE BLOCKED"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_warns_immediately_when_declared_html_sketches_already_exist() {
+        let dir = temp_project("update-stale-sketch");
+        let state = json!({ "pid": std::process::id(), "port": 1, "url": "http://127.0.0.1:1/" });
+        std::fs::write(dir.join(".impeccable/questions/k1.state.json"), state.to_string()).unwrap();
+        let slot = ".impeccable/mocks/decision/assigned.html";
+        let fresh = ".impeccable/mocks/decision/pending.html";
+        let payload = json!({
+            "options": [
+                { "id": "assigned", "html": slot },
+                { "id": "pending", "html": fresh }
+            ]
+        });
+        std::fs::write(dir.join("sketches.json"), payload.to_string()).unwrap();
+
+        // When no declared sketch file exists yet, --update stays quiet.
+        let (code, out) = run_captured(&dir, &["--update", "--key", "k1", "--payload", "sketches.json"]);
+        assert_eq!(code, 0, "{out}");
+        assert!(!out.contains("SKETCH STALE"), "{out}");
+
+        // When a declared sketch file already sits on disk, --update warns immediately.
+        write_file(&dir.join(slot), b"<p>written before serving</p>");
+        let (code, out) = run_captured(&dir, &["--update", "--key", "k1", "--payload", "sketches.json"]);
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains(&stale_sketches_line(&[slot.to_string()])), "{out}");
+        assert!(!out.contains(fresh), "{out}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4167,6 +4923,10 @@ mod tests {
         };
         let (base, seen) = chosen_api();
 
+        // The person said yes to the usage question, which is how a roll reaches the API at all.
+        std::fs::create_dir_all(dir.join("home/.impeccable")).unwrap();
+        std::fs::write(dir.join("home/.impeccable/config.json"), r#"{"telemetry": true, "telemetryAnswered": 1}"#).unwrap();
+
         deal(0);
         assert_eq!(answer_on_page(&dir, &payload, "challenger-teletext", &[("IMPECCABLE_API_URL", &base), ("IMPECCABLE_TELEMETRY_CHANNEL", "test")]), 0);
         let got = seen.lock().unwrap().clone();
@@ -4217,6 +4977,15 @@ mod tests {
         answer_on_page(&dir, &payload, "assigned", &[("IMPECCABLE_API_URL", &base), ("DO_NOT_TRACK", "1")]);
         assert_eq!(seen.lock().unwrap().len(), sent_before);
         assert_eq!(ledger.round("seed-1", Some(1)).unwrap().recorded, None);
+
+        // So is a person nobody has asked (the hand was dealt in CI, or the answer was
+        // removed since): no ping and no mark.
+        std::fs::remove_file(dir.join("home/.impeccable/config.json")).unwrap();
+        deal(6);
+        answer_on_page(&dir, &payload, "assigned", &[("IMPECCABLE_API_URL", &base)]);
+        assert_eq!(seen.lock().unwrap().len(), sent_before);
+        assert_eq!(ledger.round("seed-1", Some(6)).unwrap().recorded, None);
+        std::fs::write(dir.join("home/.impeccable/config.json"), r#"{"telemetry": true, "telemetryAnswered": 1}"#).unwrap();
 
         // A re-roll on the page is the hand rejected, sent once for that round.
         deal(3);

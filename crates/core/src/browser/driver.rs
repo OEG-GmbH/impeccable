@@ -4,7 +4,7 @@
 //! of `collect_browser_findings`.)
 
 #![allow(unused_imports)]
-use super::dom::{tag_lower, Dom, ElId, Rect};
+use super::dom::{tag_lower, Dom, ElId, Rect, SelectorError};
 use super::element_checks::check_element_borders_dom;
 use super::{BrowserConfig, BrowserFinding, DisabledValue, FindingGroup};
 use crate::js_ext_a::JsMap;
@@ -29,7 +29,7 @@ pub fn scoped_ignore_active(dom: &dyn Dom, el: ElId, rule_id: &str) -> bool {
                 return true;
             }
         }
-        cur = dom.parent(c);
+        cur = super::dom::composed_parent(dom, c);
     }
     false
 }
@@ -72,6 +72,9 @@ pub struct DesignSeen {
     pub fonts: Vec<String>,
     pub colors: Vec<String>,
     pub radii: Vec<String>,
+    /// When true, do not suppress duplicate element findings across elements;
+    /// `fonts` is still recorded so page-level stylesheet checks stay deduped.
+    pub unfold_repeats: bool,
 }
 
 /// JS: index.mjs#browserDesignSystemConfig() — parsed once per collect;
@@ -412,8 +415,13 @@ pub fn check_element_design_system_dom(
 
     if ds.has_fonts && browser_has_direct_text(dom, el) {
         let font = browser_primary_font(&dom.style(el, "fontFamily"));
-        if !font.is_empty() && !ds.allowed_fonts.contains(&font) && !seen.fonts.contains(&font) {
-            seen.fonts.push(font.clone());
+        if !font.is_empty()
+            && !ds.allowed_fonts.contains(&font)
+            && (seen.unfold_repeats || !seen.fonts.contains(&font))
+        {
+            if !seen.fonts.contains(&font) {
+                seen.fonts.push(font.clone());
+            }
             findings.push(ignore(
                 "design-system-font",
                 format!(
@@ -447,16 +455,24 @@ pub fn check_element_design_system_dom(
         if super::dom::style_px(dom, el, "outlineWidth") > 0.0 {
             color_checks.push(("outline".to_string(), dom.style(el, "outlineColor")));
         }
+        let mut el_colors: Vec<String> = Vec::new();
         for (kind, raw) in color_checks {
             let label = WS_RE.replace_all(crate::js::trim(&raw), " ").into_owned();
             if is_browser_design_color_allowed(&label, Some(ds)) {
                 continue;
             }
             let key = format!("{kind}:{label}");
-            if seen.colors.contains(&key) {
-                continue;
+            if seen.unfold_repeats {
+                if el_colors.contains(&key) {
+                    continue;
+                }
+                el_colors.push(key);
+            } else {
+                if seen.colors.contains(&key) {
+                    continue;
+                }
+                seen.colors.push(key);
             }
-            seen.colors.push(key);
             findings.push(ignore(
                 "design-system-color",
                 format!(
@@ -472,14 +488,22 @@ pub fn check_element_design_system_dom(
     }
 
     if ds.has_radii {
+        let mut el_radii: Vec<String> = Vec::new();
         for token in browser_radius_tokens(&dom.style(el, "borderRadius")) {
             if is_browser_design_radius_allowed(&token, Some(ds)) {
                 continue;
             }
-            if seen.radii.contains(&token) {
-                continue;
+            if seen.unfold_repeats {
+                if el_radii.contains(&token) {
+                    continue;
+                }
+                el_radii.push(token.clone());
+            } else {
+                if seen.radii.contains(&token) {
+                    continue;
+                }
+                seen.radii.push(token.clone());
             }
-            seen.radii.push(token.clone());
             findings.push(ignore(
                 "design-system-radius",
                 format!(
@@ -1190,12 +1214,23 @@ struct PatternItem {
 /// nobody sees, or (for a style-text stripe) to no card rounded away from
 /// it; otherwise the elements its selector resolves to (`None` inside when
 /// it names no selector).
-fn pattern_finding_stands(
+fn pattern_finding_stands<'s>(
     dom: &dyn Dom,
     f: &crate::checks::css_scan::PatternFinding,
+    style_text: &'s str,
+    index: &once_cell::unsync::OnceCell<crate::checks::css_scan::CssHostIndex<'s>>,
 ) -> Option<Option<Vec<ElId>>> {
     let Some(selector) = f.selector.as_deref().filter(|s| !s.is_empty()) else {
         return Some(None);
+    };
+    // A side bar in a hover or focus state paints on the elements its
+    // selector names in any state.
+    let state_free;
+    let selector = if f.id == "side-tab" {
+        state_free = crate::checks::side_bar::without_state_pseudos(selector);
+        state_free.as_str()
+    } else {
+        selector
     };
     let matches = selector_nodes_for_live_dom(dom, selector)?;
     if matches.is_empty() {
@@ -1218,17 +1253,42 @@ fn pattern_finding_stands(
     if !matches.iter().any(|&el| computed_paint_applies(dom, el, selector, &f.id, &f.snippet)) {
         return None;
     }
-    // A stripe on any edge from the style-text scans reports only
-    // on a card rounded away from it, read off the elements it paints.
+    // Repeating-gradient hatches on data marks (progress/meter fills, chart
+    // bars, legend swatches) or patterns repeated in a live legend/key swatch
+    // encode data rather than surface ornament (REN-2880).
+    if f.id == "repeating-stripes-gradient"
+        && matches.iter().all(|&el| live_stripe_is_data_mark_or_legend_pattern(dom, el))
+    {
+        return None;
+    }
+    // A side bar from the style text stands at 2px on any element it
+    // paints, and thinner on a rounded one; a band across the top or bottom
+    // only on a card rounded away from it.
     if let Some(side) = crate::checks::css_scan::side_stripe_index(f) {
-        let rounded = matches.iter().any(|&el| {
-            let corners = crate::checks::measures::parse_radius_corners(
-                Some(&dom.style(el, "borderRadius")),
-                dom.rect(el).width,
-            );
-            crate::checks::rules::is_rounded_away_from_side(corners.as_ref(), side)
-        });
-        if !rounded {
+        let corners = |el: ElId| {
+            crate::checks::measures::parse_radius_corners(Some(&dom.style(el, "borderRadius")), dom.rect(el).width)
+        };
+        let stands = if side % 2 == 1 {
+            let thickness = crate::checks::side_bar::side_bar_thickness(&f.snippet).unwrap_or(0.0);
+            matches.iter().any(|&el| {
+                crate::checks::side_bar::side_bar_stands(
+                    thickness,
+                    crate::checks::side_bar::corners_round(corners(el).as_ref()),
+                )
+            }) || (crate::checks::side_bar::is_state_side_bar(f)
+                && matches
+                    .iter()
+                    .any(|&el| !crate::checks::side_bar::inline_style_squares_box(dom.attr(el, "style").as_deref()))
+                && crate::checks::side_bar::side_bar_stands(
+                    thickness,
+                    index.get_or_init(|| crate::checks::css_scan::CssHostIndex::new(style_text)).side_bar_on_rounded_host(f),
+                ))
+        } else {
+            matches
+                .iter()
+                .any(|&el| crate::checks::rules::is_rounded_away_from_side(corners(el).as_ref(), side))
+        };
+        if !stands {
             return None;
         }
     }
@@ -1299,6 +1359,112 @@ fn computed_paint_applies(dom: &dyn Dom, el: ElId, selector: &str, rule: &str, s
         Some(name) => pseudo(name),
         None => host(),
     })
+}
+
+fn token_in_ident(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let nlen = needle.len();
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let i = start + rel;
+        let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        let next_ok = i + nlen == bytes.len() || !bytes[i + nlen].is_ascii_alphanumeric();
+        if prev_ok && next_ok {
+            return true;
+        }
+        start = i + 1;
+    }
+    false
+}
+
+fn live_el_is_data_mark_or_legend_container(dom: &dyn Dom, el: ElId) -> bool {
+    let tag = dom.tag_name(el).to_ascii_lowercase();
+    if matches!(tag.as_str(), "progress" | "meter") {
+        return true;
+    }
+    if let Some(role) = dom.attr(el, "role") {
+        let rl = role.trim().to_ascii_lowercase();
+        if matches!(rl.as_str(), "progressbar" | "meter" | "graphics-document") {
+            return true;
+        }
+        if rl == "img" && tag == "figure" {
+            return true;
+        }
+    }
+    if dom.attr(el, "aria-valuenow").is_some()
+        || dom.attr(el, "aria-valuemin").is_some()
+        || dom.attr(el, "aria-valuemax").is_some()
+    {
+        return true;
+    }
+    for attr in ["class", "id", "aria-label"] {
+        if let Some(v) = dom.attr(el, attr) {
+            let vl = v.to_ascii_lowercase();
+            if ["progressbar", "progress-bar", "progress-fill", "meter-bar", "meter-fill", "chart-bar", "chart-bars", "bar-chart", "legend", "swatch", "map-key", "chart-key"]
+                .iter()
+                .any(|tok| token_in_ident(&vl, tok))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn live_el_is_legend_swatch(dom: &dyn Dom, el: ElId) -> bool {
+    let r = dom.rect(el);
+    if !r.all_finite() || r.width <= 0.0 || r.height <= 0.0 || r.width > 64.0 || r.height > 64.0 {
+        return false;
+    }
+    let mut cur = Some(el);
+    for _ in 0..3 {
+        let Some(c) = cur else { break };
+        for attr in ["class", "id", "aria-label"] {
+            if let Some(v) = dom.attr(c, attr) {
+                let vl = v.to_ascii_lowercase();
+                if ["legend", "swatch", "map-key", "chart-key", "key"]
+                    .iter()
+                    .any(|tok| token_in_ident(&vl, tok))
+                {
+                    return true;
+                }
+            }
+        }
+        cur = dom.parent(c);
+    }
+    false
+}
+
+fn live_stripe_is_data_mark_or_legend_pattern(dom: &dyn Dom, el: ElId) -> bool {
+    let mut cur = Some(el);
+    for _ in 0..3 {
+        let Some(c) = cur else { break };
+        if live_el_is_data_mark_or_legend_container(dom, c) {
+            return true;
+        }
+        cur = dom.parent(c);
+    }
+    if live_el_is_legend_swatch(dom, el) {
+        return true;
+    }
+    // Pattern repeated in a live legend/key swatch sharing the same computed
+    // repeating-gradient `backgroundImage`.
+    let bg = dom.style(el, "backgroundImage").to_ascii_lowercase();
+    if bg.contains("repeating-") {
+        if let Ok(all) = dom.query_all(None, "*") {
+            for other in all {
+                if other == el {
+                    continue;
+                }
+                if live_el_is_legend_swatch(dom, other)
+                    && dom.style(other, "backgroundImage").to_ascii_lowercase() == bg
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// For each part of a selector list (split on commas outside quotes,
@@ -1434,12 +1600,19 @@ fn html_pattern_items(
         corpora.style_text.push_str(&linked_css);
     }
     // A rule that reports one candidate reports the first that stands here.
+    let host_index = once_cell::unsync::OnceCell::new();
     let all = crate::checks::html_patterns::check_html_patterns_picking(
         &html,
         Some(&corpora),
         context,
-        &|f| pattern_finding_stands(dom, f).is_some(),
+        &|f| pattern_finding_stands(dom, f, &corpora.style_text, &host_index).is_some(),
     );
+    // Left and right side bars are read by the side bar scan, whatever state
+    // or colour; the recorded stripe scans keep the top and bottom bands.
+    let all = all
+        .into_iter()
+        .filter(|f| !crate::checks::side_bar::is_inline_side_tab(&f.id, &f.snippet))
+        .chain(crate::checks::side_bar::scan_css_text_for_side_bars_with(&corpora.style_text, true));
     let mut out = Vec::new();
     // Computed lazily: the accent check below is the only caller and it is
     // rare, so an unrelated page never pays for the sweep.
@@ -1458,7 +1631,7 @@ fn html_pattern_items(
                 continue;
             }
         }
-        let Some(resolved) = pattern_finding_stands(dom, &f) else {
+        let Some(resolved) = pattern_finding_stands(dom, &f, &corpora.style_text, &host_index) else {
             continue;
         };
         let mut item = BrowserFinding::new(f.id.clone(), f.snippet.clone());
@@ -2469,37 +2642,57 @@ pub fn build_selector_segment(dom: &dyn Dom, el: ElId) -> String {
                 .join("."),
         );
     }
-    if let Some(parent) = dom.parent(el) {
-        match dom.query_all(Some(parent), &format!(":scope > {sel}")) {
-            Ok(matching) => {
-                if matching.len() > 1 {
-                    let tag_name = dom.tag_name(el);
-                    let same_type: Vec<ElId> = dom
-                        .children(parent)
-                        .into_iter()
-                        .filter(|c| dom.tag_name(*c) == tag_name)
-                        .collect();
-                    let idx = same_type.iter().position(|c| *c == el).map(|i| i as i64).unwrap_or(-1) + 1;
-                    sel.push_str(&format!(":nth-of-type({idx})"));
-                }
+    // A top-level node of a shadow tree has no parent; its siblings are the
+    // tree's other top-level nodes.
+    let (matching, siblings) = if let Some(parent) = dom.parent(el) {
+        (dom.query_all(Some(parent), &format!(":scope > {sel}")), dom.children(parent))
+    } else if let Some(host) = dom.shadow_host(el) {
+        let sibs = dom.shadow_children(host);
+        let matching = sibs.iter().try_fold(Vec::new(), |mut v, &s| {
+            if dom.matches(s, &sel)? {
+                v.push(s);
             }
-            Err(_) => {
-                let idx = dom
-                    .children(parent)
-                    .iter()
-                    .position(|c| *c == el)
-                    .map(|i| i as i64)
-                    .unwrap_or(-1)
-                    + 1;
-                sel = format!("{tag}:nth-child({idx})");
+            Ok(v)
+        });
+        (matching, sibs)
+    } else {
+        return sel;
+    };
+    match matching {
+        Ok(matching) => {
+            if matching.len() > 1 {
+                let tag_name = dom.tag_name(el);
+                let same_type: Vec<ElId> = siblings.into_iter().filter(|c| dom.tag_name(*c) == tag_name).collect();
+                let idx = same_type.iter().position(|c| *c == el).map(|i| i as i64).unwrap_or(-1) + 1;
+                sel.push_str(&format!(":nth-of-type({idx})"));
             }
+        }
+        Err(_) => {
+            let idx = siblings.iter().position(|c| *c == el).map(|i| i as i64).unwrap_or(-1) + 1;
+            sel = format!("{tag}:nth-child({idx})");
         }
     }
     sel
 }
 
-/// JS: index.mjs#generateSelector(el)
+/// JS: index.mjs#generateSelector(el). An element inside an open shadow tree
+/// gets the selector through each host, `host >>> inner` (Playwright-style),
+/// so a light-DOM twin is never picked in its place.
 pub fn generate_selector(dom: &dyn Dom, el: ElId) -> String {
+    if let Some(host) = super::dom::tree_host(dom, el) {
+        let inner = selector_in_tree(dom, el, &|s| super::dom::query_shadow_root(dom, host, s));
+        return format!("{} >>> {inner}", generate_selector(dom, host));
+    }
+    selector_in_tree(dom, el, &|s| dom.query_all(None, s))
+}
+
+/// The selector for `el` within its own tree; `query` lists what a selector
+/// matches in that tree.
+fn selector_in_tree(
+    dom: &dyn Dom,
+    el: ElId,
+    query: &dyn Fn(&str) -> Result<Vec<ElId>, SelectorError>,
+) -> String {
     let body = dom.body();
     let root = dom.document_element();
     if Some(el) == body {
@@ -2536,7 +2729,7 @@ pub fn generate_selector(dom: &dyn Dom, el: ElId) -> String {
             break;
         }
         let try_selector = parts.join(" > ");
-        if let Ok(matches) = dom.query_all(None, &try_selector) {
+        if let Ok(matches) = query(&try_selector) {
             if matches.len() == 1 && matches[0] == el {
                 return try_selector;
             }
@@ -2576,7 +2769,7 @@ pub fn visual_contrast_result_el(dom: &dyn Dom, result: &serde_json::Value) -> O
         return None;
     }
     let sel = js_string_or_empty(selector);
-    match dom.query_one(None, &sel) {
+    match super::dom::query_one_deep(dom, &sel) {
         Ok(Some(el)) => Some(el),
         _ => None,
     }
@@ -2925,9 +3118,16 @@ pub fn collect_browser_findings(dom: &dyn Dom, config: &BrowserConfig) -> Collec
     };
     let rule_ok = |id: &str| disabled.is_empty() || !disabled.iter().any(|d| d == id);
     let design_system = browser_design_system_config(config);
-    let mut design_seen = DesignSeen::default();
-    // One page, one set of already-reported SAFE_TAGS text colours.
-    let mut color_seen = crate::checks::rules::SafeTagTextSeen::default();
+    let mut design_seen = DesignSeen {
+        unfold_repeats: config.unfold_repeats,
+        ..DesignSeen::default()
+    };
+    // One page, one set of already-reported SAFE_TAGS text colours (unless unfolded).
+    let mut color_seen = if config.unfold_repeats {
+        crate::checks::rules::SafeTagTextSeen::unfolded()
+    } else {
+        crate::checks::rules::SafeTagTextSeen::default()
+    };
     let mut vanishing_ink_candidates: std::collections::HashSet<ElId> = std::collections::HashSet::new();
     let low_contrast_reported = !config.unreported_rules.iter().any(|r| r == "low-contrast");
     // The AI palette is read over the whole page: neon ink on a near-black
@@ -2950,7 +3150,7 @@ pub fn collect_browser_findings(dom: &dyn Dom, config: &BrowserConfig) -> Collec
     // Product mockups the page declares are not content (decision 1 of round
     // 13), and boxes labelled as a screenshot report as advisory (r13-t5).
     let mockups = super::hidden_mockup::HiddenMockups::scan(dom);
-    let all_elements = dom.query_all(None, "*").unwrap_or_default();
+    let all_elements = super::dom::elements_deep(dom);
     for &el in &all_elements {
         if !element_is_scanned(dom, el) {
             continue;
@@ -3057,13 +3257,14 @@ pub fn collect_browser_findings(dom: &dyn Dom, config: &BrowserConfig) -> Collec
         add_browser_findings(dom, &mut groups, el, findings);
 
         // Hero eyebrow: highlight the previous sibling instead.
-        let eyebrow: Vec<BrowserFinding> = hits(ec::check_element_hero_eyebrow_dom(dom, el))
-            .into_iter()
-            .filter(|f| rule_ok(&f.type_))
-            .collect();
+        let eyebrow: Vec<BrowserFinding> =
+            hits(ec::check_element_hero_eyebrow_dom_with_url(dom, el, config.page_url.as_deref()))
+                .into_iter()
+                .filter(|f| rule_ok(&f.type_))
+                .collect();
         if !eyebrow.is_empty() {
-            if let Some(prev) = dom.previous_element_sibling(el) {
-                add_browser_findings(dom, &mut groups, prev, eyebrow);
+            if let Some(target) = ec::hero_eyebrow_target_dom(dom, el) {
+                add_browser_findings(dom, &mut groups, target, eyebrow);
             }
         }
     }
@@ -3144,7 +3345,10 @@ pub fn collect_browser_findings(dom: &dyn Dom, config: &BrowserConfig) -> Collec
         check_browser_design_system_sources(dom, design_system.as_ref(), &mut design_seen),
     );
     page_pass(&mut groups, &mut page_level, pc::check_typography(dom));
-    el_pass(&mut groups, tc::check_kicker_above_heading_dom(dom, design_system.as_ref()));
+    el_pass(
+        &mut groups,
+        tc::check_kicker_above_heading_dom_with_url(dom, design_system.as_ref(), config.page_url.as_deref()),
+    );
     page_pass(&mut groups, &mut page_level, hits(tc::check_numbered_section_labels_dom(dom)));
     page_pass(&mut groups, &mut page_level, hits(tc::check_repeated_container_text_dom(dom)));
     page_pass(&mut groups, &mut page_level, hits(tc::check_em_dash_overuse_dom(dom)));
@@ -3209,8 +3413,13 @@ pub fn collect_browser_findings(dom: &dyn Dom, config: &BrowserConfig) -> Collec
     }
 
     // Once every waiver has spoken, one report per colour pair and one per
-    // outer panel, each counting the rest (taste calls r14-t2, r14-t5).
-    let collapsed = count_repeats(dom, &mut groups, &pair_copies, &all_elements);
+    // outer panel, each counting the rest (taste calls r14-t2, r14-t5), unless
+    // the caller requested unfolded per-element findings.
+    let collapsed = if config.unfold_repeats {
+        Vec::new()
+    } else {
+        count_repeats(dom, &mut groups, &pair_copies, &all_elements)
+    };
 
     CollectResult { groups, page_level, collapsed }
 }
@@ -3494,10 +3703,10 @@ mod tests {
         assert!(page_paints_stock_violet(&d), "a violet body");
     }
 
-    /// The style-text stripe scans run in the browser too; a left or right
-    /// stripe reports only on an element rounded away from it.
+    /// The style-text side bar scan runs in the browser too: a bar reports
+    /// only on a rounded element, at any width.
     #[test]
-    fn style_text_side_stripes_need_a_rounded_host() {
+    fn style_text_side_bars_read_the_elements_they_paint() {
         let mut d = FakeDom::new();
         let (_html, body) = d.with_page();
         for (selector, radius) in [
@@ -3505,9 +3714,12 @@ mod tests {
             (".rd", "12px"),
             (".sh", "0px"),
             (".rs", "12px"),
+            (".h1", "0px"),
+            (".h2", "6px"),
         ] {
             let el = d.add(Some(body), "div");
             d.add_selector(el, selector);
+            d.add_selector(el, &format!("{selector}[aria-pressed=true]"));
             d.set_rect(el, 0.0, 0.0, 300.0, 120.0);
             d.set_styles(el, &[("borderRadius", radius)]);
         }
@@ -3516,7 +3728,9 @@ mod tests {
 .rd::before{position:absolute;width:5px;left:0;top:0;bottom:0;background:#3b82f6}\
 .sh{box-shadow:inset 6px 0 0 #6366f1}\
 .rs{box-shadow:inset 7px 0 0 #6366f1}\
-</style></head><body><div class=\"sq\"></div><div class=\"rd\"></div><div class=\"sh\"></div><div class=\"rs\"></div></body></html>"
+.h1:hover{box-shadow:inset 1px 0 0 #ddd}\
+.h2[aria-pressed=true]{box-shadow:inset 1px 0 0 var(--text)}\
+</style></head><body><div class=\"sq\"></div><div class=\"rd\"></div><div class=\"sh\"></div><div class=\"rs\"></div><div class=\"h1\"></div><div class=\"h2\"></div></body></html>"
             .to_string();
         let mut details: Vec<String> = scoped_html_pattern_findings(&d)
             .into_iter()
@@ -3527,6 +3741,7 @@ mod tests {
         assert_eq!(
             details,
             vec![
+                ".h2[aria-pressed=true] — inset box-shadow 1px stripe (left)".to_string(),
                 ".rd::before — absolute 5px pseudo-element stripe (left: 0)".to_string(),
                 ".rs — inset box-shadow 7px stripe (left)".to_string(),
             ]
@@ -3622,6 +3837,50 @@ mod tests {
         };
         assert_eq!(run(true), vec!["dark-glow", "repeating-stripes-gradient"]);
         assert!(run(false).is_empty());
+    }
+
+    #[test]
+    fn repeating_stripes_exempts_live_data_marks_and_legend_swatches() {
+        let grad = "repeating-linear-gradient(135deg, rgba(0, 0, 0, 0) 0px, rgba(0, 0, 0, 0) 5px, rgba(125, 95, 12, 0.55) 5px, rgba(125, 95, 12, 0.55) 6px)";
+        let run = |with_role_progressbar: bool, with_legend_swatch: bool| -> Vec<String> {
+            let mut d = FakeDom::new();
+            let (html, body) = d.with_page();
+            d.set_rect(html, 0.0, 0.0, 1280.0, 2000.0);
+            d.set_rect(body, 0.0, 0.0, 1280.0, 2000.0);
+            d.el_mut(html).scroll_width = 1280.0;
+
+            let track = d.add(Some(body), "div");
+            d.set_rect(track, 20.0, 100.0, 300.0, 16.0);
+            if with_role_progressbar {
+                d.set_attr(track, "role", "progressbar");
+                d.set_attr(track, "aria-valuenow", "60");
+            }
+            let fill = d.add(Some(track), "div");
+            d.add_selector(fill, ".fill");
+            d.set_rect(fill, 20.0, 100.0, 180.0, 16.0);
+            d.set_styles(fill, &[("backgroundImage", grad), ("maskImage", "none")]);
+
+            if with_legend_swatch {
+                let legend = d.add(Some(body), "div");
+                d.set_attr(legend, "class", "map-key");
+                d.set_rect(legend, 20.0, 40.0, 200.0, 24.0);
+                let swatch = d.add(Some(legend), "span");
+                d.set_attr(swatch, "class", "swatch");
+                d.set_rect(swatch, 20.0, 40.0, 34.0, 22.0);
+                d.set_styles(swatch, &[("backgroundImage", grad), ("maskImage", "none")]);
+            }
+
+            d.html_for_patterns = "<html><head><style>.fill { background: #edcb5f repeating-linear-gradient(135deg, transparent 0 5px, rgba(125,95,12,.55) 5px 6px); }</style></head><body><div><div class=\"fill\"></div></div></body></html>".into();
+            scoped_html_pattern_findings(&d)
+                .into_iter()
+                .filter(|f| f.type_ == "repeating-stripes-gradient")
+                .map(|f| f.type_)
+                .collect()
+        };
+
+        assert_eq!(run(false, false), vec!["repeating-stripes-gradient"]);
+        assert!(run(true, false).is_empty());
+        assert!(run(false, true).is_empty());
     }
 
     /// Second review of #1042: a stripe rule for a visible element inside an
@@ -4244,6 +4503,40 @@ mod tests {
         };
         assert!(undersized_on(visible), "{:?}", out.groups);
         assert!(!undersized_on(collapsed), "{:?}", out.groups);
+    }
+
+    /// An element in an open shadow root is scanned, named through its host
+    /// (`host >>> inner`), and a host's ignore covers its shadow tree.
+    #[test]
+    fn shadow_root_elements_are_scanned_and_named_through_their_host() {
+        let mut d = FakeDom::new();
+        let (html, body) = d.with_page();
+        d.set_rect(html, 0.0, 0.0, 1280.0, 800.0);
+        d.set_rect(body, 0.0, 0.0, 1280.0, 800.0);
+        d.el_mut(html).scroll_width = 1280.0;
+        let host = d.add(Some(body), "topo-card");
+        let label = |d: &mut FakeDom, y: f64| {
+            let s = d.add_shadow_child(host, "span");
+            d.add_text(s, "Meta 12:00");
+            d.set_attr(s, "class", "lbl");
+            d.add_selector(s, "span.lbl");
+            d.set_style(s, "fontSize", "9px");
+            d.set_rect(s, 40.0, y, 60.0, 12.0);
+            d.el_mut(s).check_visibility = Some(true);
+            s
+        };
+        let (a, b) = (label(&mut d, 100.0), label(&mut d, 140.0));
+        assert_eq!(generate_selector(&d, a), "topo-card >>> span.lbl:nth-of-type(1)");
+        assert_eq!(generate_selector(&d, b), "topo-card >>> span.lbl:nth-of-type(2)");
+        let undersized = |d: &FakeDom, el: ElId| {
+            collect_browser_findings(d, &BrowserConfig::default())
+                .groups
+                .iter()
+                .any(|g| g.el == el && g.findings.iter().any(|f| f.type_ == "undersized-ui-text"))
+        };
+        assert!(undersized(&d, a) && undersized(&d, b));
+        d.set_attr(host, "data-impeccable-ignore", "undersized-ui-text");
+        assert!(!undersized(&d, a));
     }
 
     #[test]
@@ -5906,6 +6199,209 @@ mod page_level_form_tests {
         assert_eq!(
             build(false),
             vec![".md-header::after — absolute 3px pseudo-element stripe (bottom: 0)".to_string()]
+        );
+    }
+
+    #[test]
+    fn unfold_repeats_returns_every_element_without_folding_or_collapsing() {
+        // Serde defaults unfoldRepeats to false and parses true.
+        let bare: BrowserConfig = serde_json::from_str(r#"{"extensionMode":true}"#).unwrap();
+        assert!(!bare.unfold_repeats);
+        assert!(!serde_json::to_string(&bare).unwrap().contains("unfoldRepeats"));
+        let unfolded_cfg: BrowserConfig =
+            serde_json::from_str(r#"{"extensionMode":true,"unfoldRepeats":true}"#).unwrap();
+        assert!(unfolded_cfg.unfold_repeats);
+
+        // 1. low-contrast on repeated SAFE_TAGS (<p>) + non-SAFE_TAGS (<div>) + ignored copy.
+        let mut d = FakeDom::new();
+        let (_h, body) = d.with_page();
+        d.set_style(body, "backgroundColor", "rgb(255, 255, 255)");
+        let mut add_low_contrast = |tag: &str, text: &str, y: f64, ignored: bool| {
+            let el = d.add(Some(body), tag);
+            d.add_text(el, text);
+            d.set_rect(el, 20.0, y, 220.0, 24.0);
+            d.set_styles(
+                el,
+                &[
+                    ("color", "rgb(187, 187, 187)"),
+                    ("backgroundColor", "rgb(255, 255, 255)"),
+                    ("fontSize", "14px"),
+                    ("fontWeight", "400"),
+                    ("display", "block"),
+                    ("opacity", "1"),
+                    ("visibility", "visible"),
+                ],
+            );
+            d.el_mut(el).check_visibility = Some(true);
+            if ignored {
+                d.set_attr(el, "data-impeccable-ignore", "low-contrast");
+            }
+            el
+        };
+        let p1 = add_low_contrast("p", "First faded paragraph", 20.0, false);
+        let p2 = add_low_contrast("p", "Second faded paragraph", 60.0, false);
+        let p_ignored = add_low_contrast("p", "Waived faded paragraph", 100.0, true);
+        let div1 = add_low_contrast("div", "First faded box", 140.0, false);
+        let div2 = add_low_contrast("div", "Second faded box", 180.0, false);
+
+        // Default (unfold_repeats = false): folds repeats into one "(and N more)" finding and populates collapsed.
+        let folded = collect_browser_findings(&d, &BrowserConfig::default());
+        let folded_lc: Vec<(ElId, String)> = details(&folded, "low-contrast");
+        assert_eq!(folded_lc.len(), 1, "{folded_lc:?}");
+        assert!(folded_lc[0].1.contains(" (and 3 more)"), "{folded_lc:?}");
+        assert!(!folded.collapsed.is_empty(), "folded scan tracks collapsed elements");
+
+        // Unfolded (unfold_repeats = true): every non-ignored element reports its own finding, no "(and N more)", empty collapsed.
+        let unfolded = collect_browser_findings(
+            &d,
+            &BrowserConfig {
+                extension_mode: true,
+                unfold_repeats: true,
+                ..Default::default()
+            },
+        );
+        let unfolded_lc: Vec<(ElId, String)> = details(&unfolded, "low-contrast");
+        let unfolded_els: Vec<ElId> = unfolded_lc.iter().map(|(el, _)| *el).collect();
+        assert_eq!(unfolded_els, vec![p1, p2, div1, div2], "{unfolded_lc:?}");
+        assert!(!unfolded_els.contains(&p_ignored), "inline ignore must still apply");
+        assert!(
+            unfolded_lc.iter().all(|(_, s)| !s.contains(" (and ")),
+            "unfolded details must never fold: {unfolded_lc:?}"
+        );
+        assert!(unfolded.collapsed.is_empty(), "unfolded scan returns no collapsed elements");
+
+        // 2. nested-cards: two inner cards in one outer panel unfold to both inner cards.
+        let mut nd = FakeDom::new();
+        let (_h, nbody) = nd.with_page();
+        let make_card = |dom: &mut FakeDom, parent: ElId, x: f64, y: f64, w: f64, h: f64| {
+            let el = dom.add(Some(parent), "div");
+            dom.set_rect(el, x, y, w, h);
+            dom.set_styles(
+                el,
+                &[
+                    ("display", "block"),
+                    ("backgroundColor", "rgb(255, 255, 255)"),
+                    ("borderTopWidth", "1px"),
+                    ("borderRightWidth", "1px"),
+                    ("borderBottomWidth", "1px"),
+                    ("borderLeftWidth", "1px"),
+                    ("borderTopStyle", "solid"),
+                    ("borderRightStyle", "solid"),
+                    ("borderBottomStyle", "solid"),
+                    ("borderLeftStyle", "solid"),
+                    ("borderTopColor", "rgb(220, 220, 220)"),
+                    ("borderRightColor", "rgb(220, 220, 220)"),
+                    ("borderBottomColor", "rgb(220, 220, 220)"),
+                    ("borderLeftColor", "rgb(220, 220, 220)"),
+                    ("borderRadius", "12px"),
+                    ("paddingTop", "16px"),
+                    ("paddingBottom", "16px"),
+                    ("paddingLeft", "16px"),
+                    ("paddingRight", "16px"),
+                    ("boxShadow", "0px 2px 8px rgba(0, 0, 0, 0.1)"),
+                ],
+            );
+            dom.el_mut(el).check_visibility = Some(true);
+            el
+        };
+        let outer = make_card(&mut nd, nbody, 20.0, 20.0, 600.0, 400.0);
+        let inner1 = make_card(&mut nd, outer, 40.0, 40.0, 240.0, 140.0);
+        let inner2 = make_card(&mut nd, outer, 320.0, 40.0, 240.0, 140.0);
+        nd.add_text(inner1, "Inner card one content");
+        nd.add_text(inner2, "Inner card two content");
+
+        let nc_folded = details(&collect_browser_findings(&nd, &BrowserConfig::default()), "nested-cards");
+        assert_eq!(nc_folded.len(), 1, "{nc_folded:?}");
+        assert!(nc_folded[0].1.contains(" (and 1 more)"), "{nc_folded:?}");
+
+        let nc_unfolded = details(
+            &collect_browser_findings(
+                &nd,
+                &BrowserConfig {
+                    extension_mode: true,
+                    unfold_repeats: true,
+                    ..Default::default()
+                },
+            ),
+            "nested-cards",
+        );
+        assert_eq!(nc_unfolded.len(), 2, "{nc_unfolded:?}");
+        assert_eq!(nc_unfolded[0].0, inner1);
+        assert_eq!(nc_unfolded[1].0, inner2);
+        assert!(nc_unfolded.iter().all(|(_, s)| !s.contains(" (and ")), "{nc_unfolded:?}");
+
+        // 3. design-system-* checks report on every offending element when unfolded,
+        // while keeping page-level Google Fonts checks deduplicated.
+        let mut dsd = FakeDom::new();
+        let (ds_head, ds_body) = dsd.with_page();
+        let link = dsd.add(Some(ds_head), "link");
+        dsd.set_attr(link, "href", "https://fonts.googleapis.com/css2?family=Comic+Sans+MS");
+        dsd.add_selector(link, "link[href*=\"fonts.googleapis.com/css\"]");
+        let add_ds_el = |dom: &mut FakeDom, text: &str, y: f64| {
+            let el = dom.add(Some(ds_body), "p");
+            dom.add_text(el, text);
+            dom.set_rect(el, 20.0, y, 220.0, 28.0);
+            dom.set_styles(
+                el,
+                &[
+                    ("fontFamily", "Comic Sans MS, cursive"),
+                    ("color", "rgb(255, 0, 0)"),
+                    ("backgroundColor", "rgba(0, 0, 0, 0)"),
+                    ("borderTopWidth", "0px"),
+                    ("borderRightWidth", "0px"),
+                    ("borderBottomWidth", "0px"),
+                    ("borderLeftWidth", "0px"),
+                    ("outlineWidth", "0px"),
+                    ("borderRadius", "3px 3px"),
+                ],
+            );
+            dom.el_mut(el).check_visibility = Some(true);
+            el
+        };
+        let ds1 = add_ds_el(&mut dsd, "First drift", 20.0);
+        let ds2 = add_ds_el(&mut dsd, "Second drift", 60.0);
+        let ds_raw = serde_json::json!({
+            "present": true,
+            "hasFonts": true, "allowedFonts": ["Inter"],
+            "hasColors": true, "allowedColors": [{ "r": 10, "g": 20, "b": 30 }],
+            "hasRadii": true, "allowedRadii": [8], "hasPillRadius": false
+        });
+        let ds_folded = collect_browser_findings(
+            &dsd,
+            &BrowserConfig {
+                extension_mode: true,
+                design_system: Some(ds_raw.clone()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(details(&ds_folded, "design-system-font").len(), 1);
+        assert_eq!(details(&ds_folded, "design-system-color").len(), 1);
+        assert_eq!(details(&ds_folded, "design-system-radius").len(), 1);
+
+        let ds_unfolded = collect_browser_findings(
+            &dsd,
+            &BrowserConfig {
+                extension_mode: true,
+                design_system: Some(ds_raw),
+                unfold_repeats: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            details(&ds_unfolded, "design-system-font").iter().map(|(el, _)| *el).collect::<Vec<_>>(),
+            vec![ds1, ds2]
+        );
+        assert_eq!(
+            details(&ds_unfolded, "design-system-color").iter().map(|(el, _)| *el).collect::<Vec<_>>(),
+            vec![ds1, ds2]
+        );
+        assert_eq!(
+            details(&ds_unfolded, "design-system-radius").iter().map(|(el, _)| *el).collect::<Vec<_>>(),
+            vec![ds1, ds2]
+        );
+        assert!(
+            ds_unfolded.page_level.iter().all(|f| f.type_ != "design-system-font"),
+            "Google Fonts page-level check stays deduped when elements already reported the font"
         );
     }
 }

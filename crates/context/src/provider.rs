@@ -29,6 +29,9 @@ pub struct Provider {
     /// `<prefix>impeccable`
     pub command: String,
     pub skill_dir: Option<String>,
+    /// True when the skill runs from an OpenAI / ChatGPT plugin bundle
+    /// (`.codex-plugin/plugin.json` or `plugin.json` beside `skills/`).
+    pub is_openai_plugin: bool,
     /// How to spell this binary in printed commands
     /// (`impeccable_common::launcher::spell_self` of `self_raw`).
     pub self_cmd: String,
@@ -55,14 +58,28 @@ fn find_skill_dir_from(start: &str) -> Option<String> {
     }
 }
 
-fn provider_from_skill_dir(skill_dir: &str) -> Option<&'static str> {
+fn provider_and_root_from_skill_dir(skill_dir: &str) -> Option<(&'static str, String)> {
+    // Muse keeps custom skills at <home>/workspace/custom-skills/impeccable:
+    // the folder is named `custom-skills`, not `skills`, and its parent is the
+    // Muse workspace folder.
+    let parent = jsp::dirname(skill_dir);
+    if jsp::basename(&parent) == "custom-skills" && jsp::basename(&jsp::dirname(&parent)) == "workspace" {
+        return Some(("muse", jsp::dirname(&jsp::dirname(&parent))));
+    }
     // <root>/<harness>/skills/impeccable
     let skills = jsp::dirname(skill_dir);
     if jsp::basename(&skills) != "skills" {
         return None;
     }
-    let harness = jsp::basename(&jsp::dirname(&skills));
-    Some(match harness.as_str() {
+    let harness_dir = jsp::dirname(&skills);
+    let harness = jsp::basename(&harness_dir);
+    if harness == "config" && jsp::basename(&jsp::dirname(&harness_dir)) == ".gemini" {
+        return Some(("antigravity", jsp::dirname(&jsp::dirname(&harness_dir))));
+    }
+    if harness == "agent" && jsp::basename(&jsp::dirname(&harness_dir)) == ".pi" {
+        return Some(("pi", jsp::dirname(&jsp::dirname(&harness_dir))));
+    }
+    let provider = match harness.as_str() {
         ".claude" => "claude-code",
         ".cursor" => "cursor",
         ".devin" => "devin",
@@ -80,11 +97,21 @@ fn provider_from_skill_dir(skill_dir: &str) -> Option<&'static str> {
         ".trae-cn" => "trae-cn",
         ".rovodev" => "rovo-dev",
         ".vibe" => "vibe",
-        ".grok" => "grok",
         ".agent" => "antigravity",
         ".hermes" => "hermes",
         _ => return None,
-    })
+    };
+    Some((provider, jsp::dirname(&harness_dir)))
+}
+
+fn provider_from_skill_dir(skill_dir: &str) -> Option<&'static str> {
+    provider_and_root_from_skill_dir(skill_dir).map(|(p, _)| p)
+}
+
+/// The install root (`<home>` or `<project>`) containing a known harness's
+/// installed skill folder, or `None` for a source checkout or unknown layout.
+pub fn install_root_from_skill_dir(skill_dir: &str) -> Option<String> {
+    provider_and_root_from_skill_dir(skill_dir).map(|(_, root)| root)
 }
 
 pub fn detect(env: &Env, cwd: &str) -> Provider {
@@ -92,22 +119,31 @@ pub fn detect(env: &Env, cwd: &str) -> Provider {
         Some(v) => Some(jsp::resolve(cwd, &[v.trim()])),
         None => exe_path().and_then(|p| find_skill_dir_from(&jsp::dirname(&p))),
     };
+    let is_openai_plugin = skill_dir
+        .as_deref()
+        .is_some_and(crate::openai_plugin::is_openai_plugin_skill_dir);
     let id = match env.get("IMPECCABLE_PROVIDER_ID").filter(|v| !v.trim().is_empty()) {
         Some(v) => v.trim().to_string(),
         None => skill_dir
             .as_deref()
             .and_then(provider_from_skill_dir)
+            .or(if is_openai_plugin { Some("codex") } else { None })
             .unwrap_or(SOURCE_PROVIDER)
             .to_string(),
     };
-    let command_prefix = if id == "codex" { "$" } else { "/" }.to_string();
+    let command_prefix = match id.as_str() {
+        "codex" => "$",
+        "pi" => "/skill:",
+        _ => "/",
+    }
+    .to_string();
     let command = format!("{}impeccable", command_prefix);
     let self_raw = match env.get("IMPECCABLE_SELF").filter(|v| !v.trim().is_empty()) {
         Some(v) => v.trim().to_string(),
         None => exe_path().unwrap_or_else(|| "impeccable".to_string()),
     };
     let self_cmd = impeccable_common::launcher::spell_self(&self_raw);
-    Provider { id, command_prefix, command, skill_dir, self_cmd, self_raw }
+    Provider { id, command_prefix, command, skill_dir, is_openai_plugin, self_cmd, self_raw }
 }
 
 impl Provider {
@@ -129,6 +165,16 @@ impl Provider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn muse_skill_dir_resolves_to_muse() {
+        let base = if cfg!(windows) { r"C:\Users\u" } else { "/home/u" };
+        let dir = jsp::join(&[base, "workspace", "custom-skills", "impeccable"]);
+        assert_eq!(provider_from_skill_dir(&dir), Some("muse"));
+        // A `custom-skills` folder outside a Muse workspace is not Muse.
+        let other = jsp::join(&[base, "custom-skills", "impeccable"]);
+        assert_eq!(provider_from_skill_dir(&other), None);
+    }
 
     fn with_self(value: &str) -> Provider {
         let env: Env = [("IMPECCABLE_SELF".to_string(), value.to_string())].into_iter().collect();
@@ -152,5 +198,24 @@ mod tests {
             assert_eq!(p.self_cmd, value);
             assert_eq!(p.self_raw, value);
         }
+    }
+
+    #[test]
+    fn pi_skill_dirs_use_skill_command_prefix() {
+        let base = if cfg!(windows) { r"C:\Users\u" } else { "/home/u" };
+        for dir in [
+            jsp::join(&[base, ".pi", "skills", "impeccable"]),
+            jsp::join(&[base, ".pi", "agent", "skills", "impeccable"]),
+        ] {
+            assert_eq!(provider_from_skill_dir(&dir), Some("pi"), "{dir}");
+            assert_eq!(install_root_from_skill_dir(&dir).as_deref(), Some(base));
+            let env: Env = [("IMPECCABLE_SKILL_DIR".to_string(), dir)].into_iter().collect();
+            let p = detect(&env, base);
+            assert_eq!(p.id, "pi");
+            assert_eq!(p.command_prefix, "/skill:");
+            assert_eq!(p.command, "/skill:impeccable");
+        }
+        let other = jsp::join(&[base, "agent", "skills", "impeccable"]);
+        assert_eq!(provider_from_skill_dir(&other), None, "an agent dir outside .pi is not Pi's");
     }
 }

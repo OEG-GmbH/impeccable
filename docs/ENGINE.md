@@ -38,6 +38,10 @@ crates/
                every check takes in and hands back
   core         the rule logic: every `check_*` / `scan_*` and its heuristics,
                the browser rule adapters, the visual-contrast decisions
+  foundations-scan
+               the Foundations file checks over a `Source` (no fs, process
+               or clock): the CLI's disk source, and `scan_listing` over a
+               repository's tree listing for wasm hosts
   wasm         wasm-bindgen exports over `core` (the in-page bundle and the
                extension's offscreen core)
   bundle       the page JS plus the bundler: in-page bundle, extension
@@ -303,5 +307,8 @@ binary, so `bun run release:ext` is exempt from that gate. It does need
 `bun run build:extension` (and therefore a Rust toolchain and `wasm-pack`)
 before the zip is attached.
 
-CI runs the workspace build and tests (`rust`, `rust-windows`) and replays the
-oracle against a release build from the checkout under test.
+CI builds and tests the whole workspace on Linux and Windows (`rust`, `rust-windows`)
+and replays the oracle against a release build from the checkout under test.
+On macOS, `rust-macos` only type-checks every workspace target and runs the
+macOS-only `designer` and `loop_connect` tests; a green macOS job does not mean
+the full suite passed there.

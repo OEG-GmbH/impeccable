@@ -67,7 +67,8 @@ fn marker(io: &Io) -> Option<(Account, String)> {
     })
 }
 pub fn wanted(io: &Io) -> bool {
-    if io.env.get("CI").is_some_and(|v| !v.is_empty())
+    if !crate::uploads::allowed(io, crate::uploads::Kind::Setup, None)
+        || io.env.get("CI").is_some_and(|v| !v.is_empty())
         || impeccable_context::telemetry::opt_out_reason(&io.env, &io.cwd.to_string_lossy())
             .is_some()
     {
@@ -196,6 +197,7 @@ pub struct Attempt {
     account: Account,
     marker: String,
     login: u64,
+    subject: Option<String>,
     epoch: u64,
     device: String,
 }
@@ -212,7 +214,9 @@ pub fn begin(io: &Io) -> Option<Attempt> {
         return None;
     }
     let (_, marker) = marker(io)?;
-    let login = store.state()?.login;
+    let state = store.state()?;
+    let login = state.login;
+    let subject = state.subject;
     let mut local = read(io)?;
     let epoch = local["epoch"].as_u64().unwrap_or(0);
     let device = local["deviceKey"]
@@ -239,6 +243,7 @@ pub fn begin(io: &Io) -> Option<Attempt> {
         account,
         marker,
         login,
+        subject,
         epoch,
         device,
     })
@@ -246,7 +251,14 @@ pub fn begin(io: &Io) -> Option<Attempt> {
 
 impl Attempt {
     fn enabled(&self, io: &Io) -> bool {
-        read(io)
+        crate::uploads::allowed_for_identity(
+            io,
+            crate::uploads::Kind::Setup,
+            None,
+            self.login,
+            self.subject.as_deref(),
+        )
+            && read(io)
             .is_some_and(|l| l["sync"] != false && l["epoch"].as_u64().unwrap_or(0) == self.epoch)
             && !io.env.get("CI").is_some_and(|v| !v.is_empty())
             && impeccable_context::telemetry::opt_out_reason(&io.env, &io.cwd.to_string_lossy())
@@ -266,10 +278,13 @@ impl Attempt {
         };
         // Bind credentials, scope and the daily key under the same lifecycle
         // lock. A replacement sign-in must never lend its token to this claim.
-        let Some(mut session) = Session::load_for_upload_locked(&self.account) else {
+        let Some(mut session) = Session::load_for_upload_locked(&self.account, &account_lock) else {
             return;
         };
-        if session.state.login != self.login || marker(io).is_none_or(|(_, m)| m != self.marker) {
+        if session.state.login != self.login
+            || session.state.subject != self.subject
+            || marker(io).is_none_or(|(_, m)| m != self.marker)
+        {
             return;
         }
         let Ok(token) = session.access_token_locked(&account_lock) else {
@@ -305,15 +320,25 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         return 1;
     }
     if verb == "status" {
-        io.out(if read(io).is_some_and(|v| v["sync"] != false) {
-            if crate::stale_grant::status(io, "setup:write") {
-                "Setup status: on, but this sign-in can't save yet. Run impeccable login.\n"
-            } else {
-                "Setup status: on. This machine reports where Impeccable is installed, once a day.\n"
-            }
-        } else {
+        let on = read(io).is_some_and(|v| v["sync"] != false);
+        io.out(if !on {
             "Setup status: off.\n"
+        } else if !crate::uploads::signed_in(io) {
+            // Signed out, nothing is sent: never say it reports (REN-3177).
+            "Setup status: on; nothing is sent while you're signed out.\n"
+        } else if crate::stale_grant::status(io, "setup:write") {
+            io.out(&format!(
+                "Setup status: on, but this sign-in can't save yet. Run {}.\n",
+                crate::next_step::login_command(&io.env)
+            ));
+            if let Some(line) = crate::uploads::still_off(io, crate::uploads::Kind::Setup) { io.out(&line); }
+            return 0;
+        } else {
+            "Setup status: on. This machine reports where Impeccable is installed, once a day.\n"
         });
+        if on {
+            if let Some(line) = crate::uploads::still_off(io, crate::uploads::Kind::Setup) { io.out(&line); }
+        }
         return 0;
     }
     let Some(local_lock) = lock(io, Duration::from_secs(5)) else {
@@ -334,13 +359,16 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         } else {
             "Setup status: off.\n"
         });
+        if verb == "on" {
+            if let Some(line) = crate::uploads::still_off(io, crate::uploads::Kind::Setup) { io.out(&line); }
+        }
         return 0;
     }
     let result = Account::from_env(&io.env).ok().and_then(|a| {
         let url = format!("{}/cli/v1/setup/forget", a.issuer);
         let store = Store::new(&a);
         let account_lock = store.lock().ok()?;
-        Session::load(&a)
+        Session::load_holding(&a, &account_lock)
             .ok()?
             .call_locked(&account_lock, |c, t| c.post_json(&url, t, json!({})))
             .ok()
@@ -349,7 +377,10 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         io.out("Setup status: off, and what this machine reported was deleted.\n");
         0
     } else {
-        io.err("Setup status is off, but deleting what this machine reported couldn't be confirmed. Run impeccable setup forget again.\n");
+        io.err(&format!(
+            "Setup status is off, but deleting what this machine reported couldn't be confirmed. Run {} again.\n",
+            crate::next_step::command(&io.env, "setup forget")
+        ));
         1
     }
 }

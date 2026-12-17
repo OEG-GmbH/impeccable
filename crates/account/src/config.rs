@@ -149,12 +149,12 @@ mod tests {
         let at = |url: &str| Account { issuer: url.to_string(), home: PathBuf::from("/h") };
         assert_eq!(at(DEFAULT_ACCOUNT_URL).display_name(), "Impeccable");
         assert_eq!(
-            at("https://api.staging.impeccable.style").display_name(),
-            "Impeccable (api.staging.impeccable.style)"
+            at("https://api.impeccable-staging.style").display_name(),
+            "Impeccable (api.impeccable-staging.style)"
         );
         // Fork: no service has a Home link.
         assert_eq!(at(DEFAULT_ACCOUNT_URL).home_url(), None);
-        assert_eq!(at("https://api.staging.impeccable.style").home_url(), None);
+        assert_eq!(at("https://api.impeccable-staging.style").home_url(), None);
         assert_eq!(at("http://127.0.0.1:9").home_url(), None);
     }
     use super::*;

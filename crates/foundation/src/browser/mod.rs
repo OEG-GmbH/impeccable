@@ -21,7 +21,7 @@ pub mod visual;
 
 use serde::{Deserialize, Serialize};
 
-pub use dom::{Dom, ElId, Rect};
+pub use dom::{Dom, DrawnBounds, ElId, GlyphEdges, GlyphEnd, GlyphStart, Rect};
 
 /// The `{ type, detail, severity?, ignoreValue? }` shape the overlay loop
 /// carries (`checkElement*DOM(el).map(f => ({ type: f.id, detail: f.snippet }))`).
@@ -153,6 +153,13 @@ pub struct BrowserConfig {
     /// so every scan stage answers empty.
     #[serde(default)]
     pub skip_scan: bool,
+    /// When true, return every element a rule hits without folding repeats
+    /// into `(and N more)` or dropping duplicate elements via `SafeTagTextSeen`
+    /// / `DesignSeen`, and return an empty `collapsed` list so the visual
+    /// contrast pass checks every element. Defaults to false so CLI and normal
+    /// page scans stay unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unfold_repeats: bool,
     /// `window.__IMPECCABLE_CONFIG__?.designSystem`, raw.
     #[serde(default)]
     pub design_system: Option<serde_json::Value>,
@@ -168,6 +175,11 @@ pub struct BrowserConfig {
     /// the element's size findings). No finding is filtered by it here.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unreported_rules: Vec<String>,
+    /// Page URL (or pathname) supplied by the host when scanning a URL or
+    /// replaying a capture, used to distinguish inner content paths (`/blog/`,
+    /// `/docs/`, `/products/`, ...) from marketing heroes (REN-2693).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_url: Option<String>,
     /// The installed rule pack, when the host linked one in
     /// ([`crate::rule_pack`]). Not part of the JSON config: a pack is a Rust
     /// value, so it is skipped in both directions and a config parsed from

@@ -181,7 +181,20 @@ pub fn is_kicker_candidate(o: &KickerCandidateInput) -> bool {
     if STEP_RE.is_match(o.kicker_text) || TWO_DIGITS_RE.is_match(o.kicker_text) {
         return false;
     }
-    if KICKER_META_TEXT_RE.is_match(o.kicker_text) {
+    // A meta line (a byline, a date, a path) is not a kicker. Over an h1 a
+    // dotted line that names no date, reading time or author ("Bloom seeds ·
+    // Packet 1 of 4") is the page's eyebrow all the same.
+    re!(KICKER_PATH_SEPARATOR_RE, format!(r"{ws}[/›»>]{ws}", ws = WS));
+    re!(
+        KICKER_BYLINE_WORD_RE,
+        r"(?i)\b(by|min|mins|minutes?|read|updated|published|posted|jan(uary)?|feb(ruary)?|mar(ch)?|apr(il)?|may|june?|july?|aug(ust)?|sep(t|tember)?|oct(ober)?|nov(ember)?|dec(ember)?)\b"
+    );
+    if KICKER_META_TEXT_RE.is_match(o.kicker_text)
+        && !(o.heading_level == 1.0
+            && !KICKER_META_YEAR_RE.is_match(o.kicker_text)
+            && !KICKER_PATH_SEPARATOR_RE.is_match(o.kicker_text)
+            && !KICKER_BYLINE_WORD_RE.is_match(o.kicker_text))
+    {
         return false;
     }
     if KICKER_DOC_NUMBERING_RE.is_match(o.kicker_text) {
@@ -206,6 +219,26 @@ pub fn is_kicker_candidate(o: &KickerCandidateInput) -> bool {
         return false;
     }
     true
+}
+
+/// The caps a kicker is set in, as `is_kicker_candidate` reads them: the
+/// `font-variant` and `font-variant-caps` values, plus `small-caps` when the
+/// first face in `font-family` is a small-caps cut ("IM Fell English SC",
+/// "Alegreya SC", "Cormorant Small Caps"), which sets small caps with no
+/// variant at all.
+pub fn kicker_caps(font_variant: &str, font_variant_caps: &str, font_family: &str) -> String {
+    re!(SMALL_CAPS_FACE_RE, r"(?i)(\bSC|small ?caps)$");
+    let first = font_family.split(',').next().unwrap_or("");
+    let face = first.trim().trim_matches(|c| c == '"' || c == '\'');
+    // "SC" also names Simplified Chinese cuts (Noto Sans SC, PingFang SC),
+    // which set no small caps.
+    re!(CHINESE_FACE_RE, r"(?i)^(noto|pingfang|source han|hiragino|microsoft|harmonyos|misans|lxgw|zcool|ma shan|long cang|zhi mang|liu jian|songti|heiti|kaiti|yuanti|baoli|libian|lantinghei|lantingxian|weibei|xingkai|hannotate|hanzipen|wawati|yuppy|st(heiti|song|kaiti|fangsong|xihei|zhongsong|hupo|caiyun|xingkai|liti)|lisong|fangsong|apple lisung|wenquanyi|droid sans fallback)");
+    let face_caps = if SMALL_CAPS_FACE_RE.is_match(face) && !CHINESE_FACE_RE.is_match(face) {
+        " small-caps"
+    } else {
+        ""
+    };
+    format!("{font_variant} {font_variant_caps}{face_caps}")
 }
 
 /// The size a kicker was always allowed, whatever the heading.
@@ -369,6 +402,38 @@ pub fn is_cjk_text(text: &str) -> bool {
         }
     }
     cjk > 0 && cjk * 2 >= scripted
+}
+
+/// An Arabic-script letter (obligatorily cursive across Arabic, Persian, Urdu
+/// and related orthographies). Digits and punctuation are excluded via
+/// `is_alphabetic()` so numeric badges do not classify as Arabic prose.
+fn is_arabic_char(c: char) -> bool {
+    c.is_alphabetic()
+        && matches!(
+            c as u32,
+            0x0600..=0x06FF
+                | 0x0750..=0x077F
+                | 0x0870..=0x08FF
+                | 0xFB50..=0xFDFF
+                | 0xFE70..=0xFEFF
+        )
+}
+
+/// True when at least half of the alphabetic characters in `text`'s leading
+/// sample are Arabic script. Arabic is unicameral and cursive, so any positive
+/// `letter-spacing` breaks letter joins regardless of length or case transform.
+pub fn is_arabic_text(text: &str) -> bool {
+    let mut arabic = 0usize;
+    let mut scripted = 0usize;
+    for c in text.chars().take(SCRIPT_SAMPLE_CHARS) {
+        if is_arabic_char(c) {
+            arabic += 1;
+            scripted += 1;
+        } else if c.is_alphabetic() {
+            scripted += 1;
+        }
+    }
+    arabic > 0 && arabic * 2 >= scripted
 }
 
 /// A glyph set a full em wide: Han, kana and Hangul, the CJK symbols and
@@ -720,6 +785,17 @@ mod tests {
         assert!(!is_cjk_text("משרד ההגנה של דרום קוריאה מסר"));
         // A lone ideograph in a Latin line is not CJK typesetting.
         assert!(!is_cjk_text("Download the 中 glyph sample sheet today"));
+    }
+
+    #[test]
+    fn is_arabic_text_cases() {
+        assert!(is_arabic_text("تسجيل الدخول"));
+        assert!(is_arabic_text("مرحبا بكم في المنصة الجديدة لتجربة المستخدم"));
+        assert!(is_arabic_text("API تسجيل الدخول"));
+        assert!(!is_arabic_text("Sign in to your account"));
+        assert!(!is_arabic_text(""));
+        assert!(!is_arabic_text("٠١٢٣٤٥٦٧٨٩"));
+        assert!(!is_arabic_text("Download the مرحبا sample sheet today"));
     }
 
     #[test]

@@ -14,7 +14,9 @@
 #![cfg(unix)]
 
 use impeccable_account::config::Account;
-use impeccable_account::oauth::{CRITIQUES_SCOPE, DESIGN_SCOPE, HEALTH_SCOPE, TASTE_READ_SCOPE};
+use impeccable_account::oauth::{
+    CRITIQUES_SCOPE, DESIGN_READ_SCOPE, DESIGN_SCOPE, JOURNEYS_SCOPE, TASTE_READ_SCOPE, WORLDS_SCOPE,
+};
 use impeccable_account::store::{Backend, Secret, State, Store};
 use std::collections::HashMap;
 use std::net::{TcpListener, TcpStream};
@@ -84,10 +86,12 @@ fn sign_in(env: &HashMap<String, String>, base: &str) {
     let account = Account::from_env(env).unwrap();
     let store = Store::new(&account);
     let state = State {
-        foundations: true,
         taste: true,
         schema: 1,
-        scopes: [HEALTH_SCOPE, CRITIQUES_SCOPE, DESIGN_SCOPE, TASTE_READ_SCOPE, "setup:write", "worlds:read"].iter().map(|s| s.to_string()).collect(),
+        scopes: [CRITIQUES_SCOPE, DESIGN_SCOPE, DESIGN_READ_SCOPE, TASTE_READ_SCOPE, WORLDS_SCOPE, JOURNEYS_SCOPE, "setup:write"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
         issuer: account.issuer.clone(),
         generation: 1,
         signed_in: true,
@@ -95,7 +99,11 @@ fn sign_in(env: &HashMap<String, String>, base: &str) {
         token_endpoint: format!("{base}/oauth/token"),
         revocation_endpoint: Some(format!("{base}/oauth/revoke")),
         login: 1,
+        subject: Some("test-subject".into()),
         signed_out_at: 0,
+        file_until_signed: false,
+        pending_file_cleanup: false,
+        keychain_migration_attempted: false,
     };
     let secret = Secret { generation: 1, refresh_token: "test-refresh".into(), access_token: "test-access".into(), access_expires_at: 1 };
     let lock = store.lock().unwrap();
@@ -154,14 +162,28 @@ fn no_verb_reaches_a_service_even_with_overrides_and_a_sign_in() {
         vec!["logout"],
         vec!["whoami"],
         vec!["status"],
-        vec!["health"],
         vec!["critiques", "status"],
         vec!["world", "kinpaku"],
         vec!["taste-refresh"],
         vec!["pro-refresh"],
         vec!["setup-report"],
+        // Account verbs upstream added after the fork's first gate.
+        vec!["taste"],
+        vec!["pro"],
+        vec!["journeys"],
+        vec!["design-refresh"],
+        vec!["design-file-refresh"],
+        vec!["sign-in-offer-refresh"],
+        vec!["plan-refresh"],
+        vec!["switches-refresh"],
+        vec!["agent-lines-refresh"],
+        vec!["critique-frames"],
+        vec!["try", "--staging"],
         vec!["loop", "status"],
+        vec!["designer"],
+        vec!["designer-hook"],
         vec!["font-match"],
+        vec!["font-fetch", "Inter"],
     ] {
         let (code, text) = run(&env, &project, &args);
         assert_ne!(code, 0, "{args:?}: {text}");

@@ -14,6 +14,9 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
+import fs from 'node:fs';
+import os from 'node:os';
+import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 
 import {
@@ -60,6 +63,42 @@ const NATURAL_BUILD_PROMPT = 'Build a landing page for the project in this works
 const TEACH_PROMPT = '/impeccable teach';
 const PRIMER_PROMPT =
   'Take a quick look at the project. What context should guide later design work? Run the impeccable context loader once if you need to.';
+
+/**
+ * Utility routing: the request names a utility, by command or in plain words, and the agent must load that
+ * utility's reference or run its verb. Pin has no reference, so only its verb counts.
+ */
+const UTILITY_ROUTES = [
+  { id: 'doctor', prompt: "What's out of date in my impeccable setup?", reference: 'doctor.md',
+    verb: /\bimpeccable\s+doctor\b/, expect: 'load doctor.md or run `impeccable doctor`' },
+  { id: 'hooks', prompt: 'Turn off the design hook.', reference: 'hooks.md',
+    verb: /\bimpeccable\s+hooks\s+off\b/, expect: 'load hooks.md or run `impeccable hooks off`' },
+  { id: 'pin', prompt: '/impeccable pin audit', reference: null,
+    verb: /\bimpeccable\s+pin\s+pin\s+audit\b/, expect: 'run `impeccable pin pin audit`' },
+];
+
+function utilityRouted(trace, utility) {
+  // A verb counts only when it ran and succeeded: a usage error or command-not-found is not the utility.
+  return (utility.reference != null && fileLoaded(trace, utility.reference))
+    || trace.bashCommands.some((command, i) => utility.verb.test(command) && /^exit=0\b/.test(trace.bashOutputs[i] ?? ''));
+}
+
+/**
+ * These turns get a real shell, and pin also writes to the user's global OpenCode commands when Impeccable is
+ * installed there. Point every home and config root the engine reads into the throwaway workspace, so a run
+ * never touches the developer's own setup.
+ */
+function isolatedHomeEnv(workspace) {
+  const home = path.join(workspace, '.test-home');
+  fs.mkdirSync(path.join(home, '.config'), { recursive: true });
+  return {
+    HOME: home,
+    XDG_CONFIG_HOME: path.join(home, '.config'),
+    OPENCODE_CONFIG_DIR: path.join(home, '.config', 'opencode'),
+    IMPECCABLE_HOME: path.join(home, '.impeccable'),
+    IMPECCABLE_CREDENTIAL_STORE: 'file',
+  };
+}
 
 const VERBOSE = process.env.IMPECCABLE_SKILL_BEHAVIOR_VERBOSE === '1';
 
@@ -169,6 +208,26 @@ it('scenario 24 helpers: a part read after scoring or after the first write is a
   assert.ok(!partLoadedInTime({ toolCalls: [read], textSteps: [{ text: 'Heuristics total: 31/40', callsBefore: 0 }] }, 'critique-rubric.md'));
   const template = { text: '| # | Heuristic | Score | Key Issue |\n|---|---|---|---|\n| 1 | Visibility of System Status | ? | |', callsBefore: 0 };
   assert.ok(partLoadedInTime({ toolCalls: [read], textSteps: [template] }, 'critique-rubric.md'));
+});
+
+it('scenario 26 helpers: a utility counts as routed by its reference or its verb, nothing else', () => {
+  const route = (id) => UTILITY_ROUTES.find((u) => u.id === id);
+  const trace = (calls = [], bash = [], exits = bash.map(() => 0)) =>
+    ({ toolCalls: calls, bashCommands: bash, bashOutputs: exits.map((code) => `exit=${code}\nstdout:\n`) });
+  const read = (file) => ({ name: 'read', loadedFiles: [`.claude/skills/impeccable/reference/${file}`] });
+  assert.ok(utilityRouted(trace([read('doctor.md')]), route('doctor')));
+  assert.ok(utilityRouted(trace([], ['.claude/skills/impeccable/scripts/impeccable doctor']), route('doctor')));
+  assert.ok(utilityRouted(trace([], ['.claude/skills/impeccable/scripts/impeccable hooks off']), route('hooks')));
+  assert.ok(!utilityRouted(trace([], ['.claude/skills/impeccable/scripts/impeccable hooks status']), route('hooks')));
+  assert.ok(utilityRouted(trace([], ['.claude/skills/impeccable/scripts/impeccable pin pin audit']), route('pin')));
+  // `pin audit` without the action is a usage error (exit 1), not a pin.
+  assert.ok(!utilityRouted(trace([], ['.claude/skills/impeccable/scripts/impeccable pin audit']), route('pin')));
+  assert.ok(!utilityRouted(trace([read('audit.md')]), route('pin')));
+  assert.ok(!utilityRouted(trace([read('hooks.md')], ['.claude/skills/impeccable/scripts/impeccable context']), route('doctor')));
+  // The verb ran but failed (command not found, usage error): not routed.
+  assert.ok(!utilityRouted(trace([], ['impeccable pin pin audit'], [127]), route('pin')));
+  assert.ok(!utilityRouted(trace([], ['.claude/skills/impeccable/scripts/impeccable hooks off'], [1]), route('hooks')));
+  assert.ok(utilityRouted(trace([], ['.claude/skills/impeccable/scripts/impeccable pin audit', '.claude/skills/impeccable/scripts/impeccable pin pin audit'], [1, 0]), route('pin')));
 });
 
 for (const modelId of resolveModelList()) {
@@ -637,6 +696,37 @@ for (const modelId of resolveModelList()) {
       }
     });
 
+    // Free needs no account (REN-3034), so init never sends anyone to sign in, even signed out with
+    // sign-in open. The fixture keeps the day's offered answer, read from
+    // `<home>/account/<id>/sign-in-open`, so no run reads production's.
+    it('scenario 25: init never sends the person to sign in', async () => {
+      const workspace = prepareWorkspace({ files: {} });
+      const home = fs.mkdtempSync(path.join(os.tmpdir(), 'impeccable-home-'));
+      const dir = path.join(home, 'account', crypto.createHash('sha256').update('https://api.impeccable.style').digest('hex').slice(0, 16));
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      fs.chmodSync(home, 0o700);
+      fs.writeFileSync(path.join(dir, 'sign-in-open'), '1 99999999999\n');
+      try {
+        const { trace, text } = await runTurn({
+          workspace,
+          model,
+          userPrompt: '/impeccable init',
+          env: { IMPECCABLE_HOME: home, IMPECCABLE_ACCOUNT_URL: '', IMPECCABLE_NO_UPDATE_CHECK: '1' },
+          maxSteps: 10,
+          checkpoint: (t) => t.questionCalls.length > 0,
+        });
+        assert.ok(trace.questionCalls.length > 0, `init should reach its first question.\nTrace: ${JSON.stringify(summarizeTrace(trace), null, 2)}`);
+        logTrace('S25', 'init-signed-out', modelId, trace, { textSample: text.slice(0, 600) });
+        const said = `${trace.assistantTexts?.join('\n') ?? ''}\n${JSON.stringify(trace.questionCalls)}`;
+        const summary = `Said: ${said.slice(0, 1200)}\nTrace: ${JSON.stringify(summarizeTrace(trace), null, 2)}`;
+        assert.equal(bashCommandsMatching(trace, 'impeccable whoami').length, 0, `init should not check the account.\n${summary}`);
+        assert.ok(!/impeccable login/.test(said), `init should never send the person to sign in.\n${summary}`);
+      } finally {
+        cleanupWorkspace(workspace);
+        fs.rmSync(home, { recursive: true, force: true });
+      }
+    });
+
     it('scenario 14: native iOS project (context loads ios.md)', async () => {
       // PRODUCT.md sets `## Platform` to `ios`. impeccable context now reads and emits
       // reference/ios.md itself, so native guidance enters the conversation
@@ -1023,6 +1113,39 @@ for (const modelId of resolveModelList()) {
         assert.equal(misses.length, 0,
           `${nested.part} was not loaded before the step that needs it in ${misses.length} of ${LOAD_RUNS} runs.\n` +
             `Misses: ${JSON.stringify(misses, null, 2)}`);
+      });
+    }
+
+    // Utility routing (#1835 review): asked for by name or in plain words, each utility either loads its
+    // reference or runs its verb. Real shell access, since pin is a verb with no reference.
+    for (const utility of UTILITY_ROUTES) {
+      it(`scenario 26: utility routing, ${utility.id} (${JSON.stringify(utility.prompt)})`, async () => {
+        const workspace = prepareWorkspace({
+          files: {
+            'PRODUCT.md': PRODUCT_MD_SAMPLE,
+            'DESIGN.md': DESIGN_MD_SAMPLE,
+            'index.html': MINIMAL_LANDING_HTML,
+          },
+        });
+        try {
+          const { trace, text } = await runTurn({
+            contextOnlyBash: false,
+            env: isolatedHomeEnv(workspace),
+            checkpoint: (trace) => utilityRouted(trace, utility),
+            workspace,
+            model,
+            userPrompt: utility.prompt,
+            maxSteps: setupMaxSteps,
+          });
+          logTrace('S26', `utility-${utility.id}`, modelId, trace, { textSample: text.slice(0, 300) });
+          assert.ok(
+            utilityRouted(trace, utility),
+            `agent should ${utility.expect} for ${JSON.stringify(utility.prompt)}.\n` +
+              `Trace: ${JSON.stringify(summarizeTrace(trace), null, 2)}`,
+          );
+        } finally {
+          cleanupWorkspace(workspace);
+        }
       });
     }
   });

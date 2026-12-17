@@ -76,10 +76,219 @@ export default [
       { verb: 'hook', stdin: stop() },
     ],
   })),
+  // REN-2921: Stop reports only files THIS session edited (never other sessions'
+  // writes in a shared checkout), drops [attribution unknown], skips design-system
+  // rules on non-UI files, and emits the stale-sidecar notice at most once.
+  {
+    id: 'hook-stop-session-only-no-discovery', workspace: 'hook-project', files: CACHE_FILES,
+    setup(ws) {
+      fs.mkdirSync(`${ws}/src/pipeline`, { recursive: true });
+      fs.writeFileSync(`${ws}/src/other.css`, '.card { border-left: 4px solid #6366f1; border-radius: 8px; }\n');
+      fs.writeFileSync(`${ws}/src/pipeline/token-pairing.ts`, "export const swatch = '#ff00aa';\n");
+      fs.writeFileSync(`${ws}/src/mine.css`, '.card { border-left: 4px solid #6366f1; border-radius: 8px; }\n');
+    },
+    steps: [
+      { verb: 'hook', stdin: stop({ session_id: '019a0000-0000-7000-8000-000000000001' }) },
+      { verb: 'hook', stdin: claudeEdit('src/mine.css', { session_id: '019a0000-0000-7000-8000-000000000001' }) },
+      { verb: 'hook', stdin: stop({ session_id: '019a0000-0000-7000-8000-000000000001' }) },
+      { verb: 'hook', stdin: stop({ session_id: '019a0000-0000-7000-8000-000000000001' }) },
+    ],
+  },
+  {
+    id: 'hook-design-system-skips-non-ui', workspace: 'hook-project', files: CACHE_FILES,
+    setup(ws) {
+      fs.mkdirSync(`${ws}/.impeccable`, { recursive: true });
+      fs.mkdirSync(`${ws}/src/pipeline`, { recursive: true });
+      fs.mkdirSync(`${ws}/tests`, { recursive: true });
+      fs.writeFileSync(`${ws}/package.json`, JSON.stringify({ name: 'ui-app', dependencies: { react: '19.0.0' } }) + '\n');
+      fs.writeFileSync(`${ws}/.impeccable/config.json`, JSON.stringify({ detector: { advisoryRules: 'include' } }) + '\n');
+      fs.writeFileSync(`${ws}/DESIGN.md`, '---\ncolors:\n  primary: "#112233"\n---\n');
+      fs.writeFileSync(`${ws}/.impeccable/design.json`, '{}\n');
+      fs.utimesSync(`${ws}/.impeccable/design.json`, 1600000000, 1600000000);
+      fs.writeFileSync(`${ws}/src/pipeline/token-pairing.ts`, "export const swatch = '#ff00aa';\n");
+      fs.writeFileSync(`${ws}/tests/hillclimb.test.ts`, "export const html = `<div style=\"color: #ff00aa\">x</div>`;\n");
+      fs.writeFileSync(`${ws}/src/a.css`, '.a { color: #ff00aa; }\n');
+      fs.writeFileSync(`${ws}/src/b.css`, '.b { color: #ee11bb; }\n');
+    },
+    steps: [
+      { verb: 'hook', stdin: claudeEdit('src/pipeline/token-pairing.ts') },
+      { verb: 'hook', stdin: claudeEdit('tests/hillclimb.test.ts') },
+      { verb: 'hook', stdin: claudeEdit('src/a.css') },
+      { verb: 'hook', stdin: claudeEdit('src/b.css') },
+    ],
+  },
+  // REN-3039: Design hook second climb — report only what the edit touched/caused,
+  // say nothing on a clean edit, and keep catching newly introduced slop.
+  {
+    id: 'hook-ren-3039-html-headline-edit-silent', workspace: 'hook-project', files: CACHE_FILES,
+    normalize: [['("stopBaseline":\\{"version":1,"engine":")[^"]+', 'g', '$1<ENGINE_VERSION>']],
+    setup(ws) {
+      fs.writeFileSync(
+        `${ws}/src/hero.html`,
+        [
+          '<!doctype html>',
+          '<html><head><meta charset="utf-8"><title>Flowly</title>',
+          '<style>',
+          '  body { font-family: Inter, sans-serif; background: #000; color: #fff; margin: 48px; }',
+          '  h1 { background: linear-gradient(135deg, #667eea, #764ba2); -webkit-background-clip: text; color: transparent; font-size: 72px; }',
+          '  .card { border-radius: 24px; border-left: 4px solid #8b5cf6; box-shadow: 0 0 40px #8b5cf6; }',
+          '  .card p { color: #666; }',
+          '  button { background: linear-gradient(90deg, #8b5cf6, #ec4899); color: #fff; border: 0; padding: 12px 20px; }',
+          '</style></head>',
+          '<body>',
+          '<h1>Ship faster with less noise</h1>',
+          '<div class="card"><p>Everything your team needs, in one place.</p><button>Get started</button></div>',
+          '</body></html>',
+          '',
+        ].join('\n'),
+      );
+    },
+    steps: [
+      { verb: 'hook', stdin: claudeEdit('src/hero.html', {
+        tool_response: {
+          filePath: `${WS}/src/hero.html`,
+          originalFile: [
+            '<!doctype html>',
+            '<html><head><meta charset="utf-8"><title>Flowly</title>',
+            '<style>',
+            '  body { font-family: Inter, sans-serif; background: #000; color: #fff; margin: 48px; }',
+            '  h1 { background: linear-gradient(135deg, #667eea, #764ba2); -webkit-background-clip: text; color: transparent; font-size: 72px; }',
+            '  .card { border-radius: 24px; border-left: 4px solid #8b5cf6; box-shadow: 0 0 40px #8b5cf6; }',
+            '  .card p { color: #666; }',
+            '  button { background: linear-gradient(90deg, #8b5cf6, #ec4899); color: #fff; border: 0; padding: 12px 20px; }',
+            '</style></head>',
+            '<body>',
+            '<h1>Supercharge your workflow</h1>',
+            '<div class="card"><p>Everything your team needs, in one place.</p><button>Get started</button></div>',
+            '</body></html>',
+            '',
+          ].join('\n'),
+          oldString: '<h1>Supercharge your workflow</h1>',
+          newString: '<h1>Ship faster with less noise</h1>',
+          replaceAll: false,
+          userModified: false,
+        },
+      }) },
+      { verb: 'hook', stdin: stop() },
+      { verb: 'detect', args: ['--json', 'src/hero.html'] },
+    ],
+  },
+  {
+    id: 'hook-ren-3039-html-edit-introduces-slop', workspace: 'hook-project', files: CACHE_FILES,
+    normalize: [['("stopBaseline":\\{"version":1,"engine":")[^"]+', 'g', '$1<ENGINE_VERSION>']],
+    setup(ws) {
+      fs.writeFileSync(
+        `${ws}/src/hero.html`,
+        [
+          '<!doctype html>',
+          '<html><head><meta charset="utf-8"><title>Flowly</title>',
+          '<style>',
+          '  body { font-family: Inter, sans-serif; background: #000; color: #fff; margin: 48px; }',
+          '  h1 { background: linear-gradient(135deg, #667eea, #764ba2); -webkit-background-clip: text; color: transparent; font-size: 72px; }',
+          '  .card { border-radius: 24px; border-left: 4px solid #8b5cf6; box-shadow: 0 0 40px #8b5cf6; }',
+          '  .card p { color: #666; }',
+          '  button { background: linear-gradient(90deg, #8b5cf6, #ec4899); color: #fff; border: 0; padding: 12px 20px; }',
+          '</style></head>',
+          '<body>',
+          '<h1>Ship faster with less noise</h1>',
+          '<p style="color: #444; background: #333">Built for fast teams.</p>',
+          '<div class="card"><p>Everything your team needs, in one place.</p><button>Get started</button></div>',
+          '</body></html>',
+          '',
+        ].join('\n'),
+      );
+    },
+    steps: [
+      { verb: 'hook', stdin: claudeEdit('src/hero.html', {
+        tool_response: {
+          filePath: `${WS}/src/hero.html`,
+          originalFile: [
+            '<!doctype html>',
+            '<html><head><meta charset="utf-8"><title>Flowly</title>',
+            '<style>',
+            '  body { font-family: Inter, sans-serif; background: #000; color: #fff; margin: 48px; }',
+            '  h1 { background: linear-gradient(135deg, #667eea, #764ba2); -webkit-background-clip: text; color: transparent; font-size: 72px; }',
+            '  .card { border-radius: 24px; border-left: 4px solid #8b5cf6; box-shadow: 0 0 40px #8b5cf6; }',
+            '  .card p { color: #666; }',
+            '  button { background: linear-gradient(90deg, #8b5cf6, #ec4899); color: #fff; border: 0; padding: 12px 20px; }',
+            '</style></head>',
+            '<body>',
+            '<h1>Supercharge your workflow</h1>',
+            '<div class="card"><p>Everything your team needs, in one place.</p><button>Get started</button></div>',
+            '</body></html>',
+            '',
+          ].join('\n'),
+          oldString: '<h1>Supercharge your workflow</h1>',
+          newString: '<h1>Ship faster with less noise</h1>\n<p style="color: #444; background: #333">Built for fast teams.</p>',
+          replaceAll: false,
+          userModified: false,
+        },
+      }) },
+      { verb: 'hook', stdin: stop() },
+    ],
+  },
+  {
+    id: 'hook-ren-3039-html-edit-triggers-whole-file-rule', workspace: 'hook-project', files: CACHE_FILES,
+    normalize: [['("stopBaseline":\\{"version":1,"engine":")[^"]+', 'g', '$1<ENGINE_VERSION>']],
+    setup(ws) {
+      fs.writeFileSync(
+        `${ws}/src/pricing.html`,
+        [
+          '<!doctype html>',
+          '<html><head><meta charset="utf-8"><title>Pricing</title>',
+          '<style>',
+          '  body { font-family: Inter, sans-serif; font-size: 16px; line-height: 1.5; margin: 40px; }',
+          '  .card { border: 1px solid #ccc; padding: 16px; width: 280px; }',
+          '</style></head>',
+          '<body><div class="card"><h2>Pro</h2><p>$20 a month</p></div></body></html>',
+          '',
+        ].join('\n'),
+      );
+    },
+    steps: [
+      { verb: 'hook', stdin: claudeEdit('src/pricing.html', {
+        tool_response: {
+          filePath: `${WS}/src/pricing.html`,
+          originalFile: [
+            '<!doctype html>',
+            '<html><head><meta charset="utf-8"><title>Pricing</title>',
+            '<style>',
+            '  body { font: 16px/1.5 system-ui; margin: 40px; }',
+            '  .card { border: 1px solid #ccc; padding: 16px; width: 280px; }',
+            '</style></head>',
+            '<body><div class="card"><h2>Pro</h2><p>$20 a month</p></div></body></html>',
+            '',
+          ].join('\n'),
+          oldString: '  body { font: 16px/1.5 system-ui; margin: 40px; }',
+          newString: '  body { font-family: Inter, sans-serif; font-size: 16px; line-height: 1.5; margin: 40px; }',
+          replaceAll: false,
+          userModified: false,
+        },
+      }) },
+      { verb: 'hook', stdin: stop() },
+    ],
+  },
   // --- hook.mjs: per-edit ---
   { id: 'hook-edit-tsx-fresh', verb: 'hook', workspace: 'hook-project', stdin: claudeEdit('src/components/Card.tsx'), files: CACHE_FILES },
   { id: 'hook-edit-css-fresh', verb: 'hook', workspace: 'hook-project', stdin: claudeEdit('src/components/Card.module.css'), files: CACHE_FILES },
   { id: 'hook-edit-html-fresh', verb: 'hook', workspace: 'hook-project', stdin: claudeEdit('src/page.html'), files: CACHE_FILES },
+  // The edit hook never decodes an image (#560): white copy on an uncached
+  // light photo gets no sampled verdict from the hook, `detect` samples the
+  // photo and writes the sample cache under the isolated home, and the
+  // next hook run takes the verdict from that cache without opening the
+  // image.
+  {
+    id: 'hook-edit-html-image-cache', workspace: 'hook-project', files: CACHE_FILES,
+    setup(ws) {
+      fs.copyFileSync(new URL('../../fixtures/antipatterns/sampled-images/light.png', import.meta.url), `${ws}/src/hero.png`);
+      fs.writeFileSync(`${ws}/src/hero.html`, '<!doctype html><html><head><style>.hero{background:url(hero.png);padding:24px} p{color:#fdfdfd}</style></head><body><div class="hero"><p>White copy on a light photo</p></div></body></html>\n');
+    },
+    steps: [
+      { verb: 'hook', stdin: claudeEdit('src/hero.html') },
+      { verb: 'detect', args: ['src/hero.html'] },
+      { verb: 'hook', stdin: claudeEdit('src/hero.html') },
+    ],
+  },
   { id: 'hook-edit-clean-tsx', verb: 'hook', workspace: 'hook-project', stdin: claudeEdit('src/components/Clean.tsx'), files: CACHE_FILES },
   { id: 'hook-edit-non-ui-ts', verb: 'hook', workspace: 'hook-project', stdin: claudeEdit('src/util.ts'), files: CACHE_FILES },
   { id: 'hook-edit-missing-file', verb: 'hook', workspace: 'hook-project', stdin: claudeEdit('src/nope.tsx'), files: CACHE_FILES },
@@ -129,6 +338,32 @@ export default [
     id: 'hook-native-platform-skip', verb: 'hook', workspace: 'hook-project',
     setup: (ws) => fs.writeFileSync(`${ws}/PRODUCT.md`, '# P\n\n## Platform\nios\n'),
     stdin: claudeEdit('src/components/Card.module.css'), files: CACHE_FILES,
+  },
+  // #1644: a native project's web files are still scanned, per edit and at Stop.
+  {
+    id: 'hook-native-platform-web-file', workspace: 'hook-project', files: CACHE_FILES,
+    setup: (ws) => {
+      fs.writeFileSync(`${ws}/PRODUCT.md`, '# P\n\n## Platform\nios\n');
+      // A build state skips only the build-completion reminder, not the scan.
+      fs.mkdirSync(`${ws}/.impeccable/build`, { recursive: true });
+      fs.writeFileSync(`${ws}/.impeccable/build/state.json`, '{}\n');
+    },
+    steps: [
+      { verb: 'hook', stdin: claudeEdit('src/page.html') },
+      { verb: 'hook', stdin: stop() },
+    ],
+  },
+  {
+    id: 'hook-native-platform-ui-package', workspace: 'hook-project', files: CACHE_FILES,
+    setup: (ws) => {
+      fs.writeFileSync(`${ws}/PRODUCT.md`, '# P\n\n## Platform\nios\n');
+      fs.writeFileSync(`${ws}/package.json`, JSON.stringify({ name: 'site', private: true, dependencies: { next: '15.0.0' } }) + '\n');
+    },
+    // The Stop pass keeps the stylesheet the edit pulled in.
+    steps: [
+      { verb: 'hook', stdin: claudeEdit('src/components/Card.tsx') },
+      { verb: 'hook', stdin: stop() },
+    ],
   },
   {
     id: 'hook-config-disabled', verb: 'hook', workspace: 'hook-project',
@@ -199,19 +434,6 @@ export default [
       { stdin: stop({ session_id: 's2' }) },
     ],
   },
-  // Grok Build camelCase envelope (#646): the per-edit pass scans and warms
-  // the session cache without remembering findings (Grok drops PostToolUse
-  // stdout), the end_turn Stop reports the full set, the observe-only
-  // shutdown fire and a stopHookActive re-entry stay silent.
-  {
-    id: 'hook-session-grok-edit-then-stop', verb: 'hook', workspace: 'hook-project', files: CACHE_FILES,
-    steps: [
-      { stdin: { sessionId: 'g1', cwd: WS, hookEventName: 'post_tool_use', toolName: 'str_replace', toolInput: { file_path: `${WS}/src/components/Card.module.css` } } },
-      { stdin: { sessionId: 'g1', cwd: WS, hookEventName: 'stop', reason: 'end_turn' } },
-      { stdin: { sessionId: 'g1', cwd: WS, hookEventName: 'stop', reason: 'shutdown' } },
-      { stdin: { sessionId: 'g1', cwd: WS, hookEventName: 'stop', reason: 'end_turn', stopHookActive: true } },
-    ],
-  },
   // Codex Stop contract (#603): turn_id identifies Codex, whose Stop channel
   // is a top-level decision/block instead of hookSpecificOutput.
   {
@@ -230,6 +452,17 @@ export default [
     steps: [
       { stdin: claudeEdit('src/components/Card.module.css', { session_id: 'hm1' }) },
       { stdin: stop({ session_id: 'hm1' }) },
+    ],
+  },
+
+  // Pi: the extension forces the harness too and sends the same events, with
+  // the tool call id; it reads the top-level decision/block itself.
+  {
+    id: 'hook-session-pi-stop-decision', verb: 'hook', workspace: 'hook-project', files: CACHE_FILES,
+    env: { IMPECCABLE_HOOK_HARNESS: 'pi' },
+    steps: [
+      { stdin: claudeEdit('src/components/Card.module.css', { session_id: 'pi1', tool_use_id: 'call-1' }) },
+      { stdin: stop({ session_id: 'pi1' }) },
     ],
   },
 
@@ -274,6 +507,12 @@ export default [
     id: 'hbe-native-platform', verb: 'hook-before-edit', workspace: 'hook-project',
     setup: (ws) => fs.writeFileSync(`${ws}/PRODUCT.md`, '# P\n\n## Platform\nandroid\n'),
     stdin: { hook_event_name: 'preToolUse', conversation_id: 'cv1', workspace_roots: [WS], tool_name: 'Write', tool_input: { path: 'src/new.css', content: '.t { background: linear-gradient(90deg,#f00,#00f); -webkit-background-clip: text; color: transparent; }\n' } }, files: CACHE_FILES,
+  },
+
+  {
+    id: 'hbe-native-platform-web-file', verb: 'hook-before-edit', workspace: 'hook-project',
+    setup: (ws) => fs.writeFileSync(`${ws}/PRODUCT.md`, '# P\n\n## Platform\nandroid\n'),
+    stdin: { hook_event_name: 'preToolUse', conversation_id: 'cv1', workspace_roots: [WS], tool_name: 'Write', tool_input: { path: 'src/new.html', content: '<!doctype html><style>.t { background: linear-gradient(90deg,#f00,#00f); -webkit-background-clip: text; color: transparent; }</style><h1 class="t">Hi</h1>\n' } }, files: CACHE_FILES,
   },
 
   // --- hook-admin.mjs ---

@@ -1,10 +1,34 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
+
+const skillMarkdown = (dir = join(ROOT, 'skill')) => readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+  const path = join(dir, entry.name);
+  if (entry.isDirectory()) return entry.name === 'bin' ? [] : skillMarkdown(path);
+  return entry.name.endsWith('.md') ? [path] : [];
+});
+
+// Command text in a skill file: fenced lines that name `impeccable` (and their continuations), and inline code spans that do or that start with a flag.
+const commandText = (text) => {
+  const out = [];
+  let fenced = false;
+  let continued = false;
+  for (const line of text.replace(/\r\n?/g, '\n').split('\n')) {
+    if (/^\s*```/.test(line)) { fenced = !fenced; continued = false; continue; }
+    if (fenced) {
+      if (continued || /impeccable(?:\.cmd)? [a-z]/.test(line)) out.push(line);
+      continued = /\\\s*$/.test(line);
+    }
+    else for (const span of line.match(/`[^`]+`/g) ?? []) if (/impeccable(?:\.cmd)? [a-z]|^`--[a-z]/.test(span)) out.push(span);
+  }
+  return out;
+};
+
+const DOUBLE_QUOTED_VALUE = /"<[^"]*>"|"[A-Z_]{3,}"|--(?:text|reason|prompt|element-id|classes) "|error "|steer_done \["/;
 
 // new-work.md plus the branch files it loads on the step that needs them.
 const newWorkFlow = () => ['new-work.md', 'new-work-world.md', 'new-work-comp.md']
@@ -12,6 +36,14 @@ const newWorkFlow = () => ['new-work.md', 'new-work-world.md', 'new-work-comp.md
   .join('\n');
 
 describe('skill reference authoring contracts', () => {
+  it('never puts page text inside a shell command when saving a report (#1715)', () => {
+    for (const file of ['audit.md', 'audit.native.md', 'critique.md']) {
+      const text = readFileSync(join(ROOT, 'skill/reference', file), 'utf-8');
+      assert.doesNotMatch(text, /IMPECCABLE_(CRITIQUE|REPORT)_META=/, file);
+      assert.match(text, /--meta /, file);
+    }
+  });
+
   it('keeps direction contracts in development-only surface briefs', () => {
     const newWork = readFileSync(join(ROOT, 'skill/reference/new-work.md'), 'utf-8').replace(/\r\n?/g, '\n');
     const recordDecision = newWork.match(/## 5\. Record the decision\n([\s\S]*?)\n## 6\./)?.[1] ?? '';
@@ -84,6 +116,17 @@ describe('skill reference authoring contracts', () => {
     assert.match(critique, /write `not applicable \(native platform\)` instead/);
   });
 
+  it('keeps critique a fresh review that reads the earlier snapshot last', () => {
+    const critique = readFileSync(join(ROOT, 'skill/reference/critique.md'), 'utf-8').replace(/\r\n?/g, '\n');
+    const assessmentA = critique.match(/### Assessment A: Design Review\n([\s\S]*?)\n### Assessment B/)?.[1] ?? '';
+    const sinceLastRun = critique.match(/### Deliver the Report\n[\s\S]*?\n### Since Last Run\n([\s\S]*?)\n### Persist the Snapshot/)?.[1] ?? '';
+
+    assert.match(assessmentA, /every defect as its own finding/);
+    assert.doesNotMatch(assessmentA, /snapshot|\.impeccable\/critique/);
+    assert.match(critique, /#### All Findings\n/);
+    assert.match(sinceLastRun, /`closed: true`/, 'the earlier snapshot is opened after the report is delivered and before this run is saved');
+  });
+
   it('keeps reduced-motion guidance on the animation build path', () => {
     const animate = readFileSync(join(ROOT, 'skill/reference/animate.md'), 'utf-8').replace(/\r\n?/g, '\n');
     const accessibility = animate.match(/## Accessibility and control\n([\s\S]*?)\n## Verify/)?.[1] ?? '';
@@ -103,9 +146,9 @@ describe('skill reference authoring contracts', () => {
     assert.match(polish, /compares the file's exact current content fingerprint/);
     assert.match(polish, /Unchanged staged, unstaged, or untracked content remains current/);
     assert.match(polish, /any byte change, deletion, or replacement with a non-file closes the backlog/);
-    assert.match(polish, /latest "<resolved target>" --json/);
+    assert.match(polish, /latest '<resolved target>' --json/);
     assert.match(polish, /exact `snapshot_file` identity/);
-    assert.match(polish, /close "<resolved target>" "<snapshot_file returned by latest>"/);
+    assert.match(polish, /close '<resolved target>' '<snapshot_file returned by latest>'/);
     assert.match(polish, /if a newer critique landed meanwhile, its backlog stays live/);
     assert.doesNotMatch(polish, /git status|git log/);
   });
@@ -147,7 +190,7 @@ describe('skill reference authoring contracts', () => {
   it('sizes the hand by the verdicts, never by a requested count', () => {
     const newWork = newWorkFlow();
     const handComposition = newWork.match(
-      /A hand holds at most three full-card challengers[\s\S]*?Add one card for your own top-ranked grounded candidate/,
+      /The decision page shows three cards[\s\S]*?Add one card for your own top-ranked grounded candidate/,
     )?.[0] ?? '';
 
     assert.match(handComposition, /follows the verdicts, never a number the user named/);
@@ -208,6 +251,29 @@ describe('skill reference authoring contracts', () => {
 
       assert.deepEqual(scores, sections, filename);
     }
+  });
+});
+
+describe('command values in skill text', () => {
+  it('never double-quotes a page, repository or user value in a command (#1841)', () => {
+    for (const file of skillMarkdown()) {
+      for (const line of commandText(readFileSync(file, 'utf-8'))) {
+        assert.doesNotMatch(line, DOUBLE_QUOTED_VALUE, `${file}: ${line}`);
+      }
+    }
+  });
+
+  it('does not tell the agent to join scan targets with spaces', () => {
+    assert.doesNotMatch(readFileSync(join(ROOT, 'skill/reference/routing.md'), 'utf-8'), /joined by spaces/);
+  });
+
+  it('states the escape rule in Setup', () => {
+    const skill = readFileSync(join(ROOT, 'skill/SKILL.src.md'), 'utf-8');
+    assert.match(skill, /\*\*Command values are data\.\*\* Single-quote page, repository, and user text/);
+    assert.match(skill, /For `impeccable\.cmd`, pass structured payloads through a file flag \(`--data-file`, `--prompt-file`\)/);
+    assert.match(skill, /otherwise double-quote the value, and if it has a double quote \(curly too\)/);
+    const live = readFileSync(join(ROOT, 'skill/reference/live.md'), 'utf-8');
+    assert.match(live, /--data-file <path>/);
   });
 });
 

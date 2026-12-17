@@ -44,10 +44,18 @@ function git(cwd, ...args) {
 }
 
 // The D4 engine release-order guard would otherwise probe the network for
-// published engine assets, and the engine source guard needs an engine tag the
-// fixture does not have. Most scenarios exercise neither, so both start off;
-// the scenarios for each guard switch it back on through `env`.
-const ENGINE_GUARDS_OFF = { IMPECCABLE_SKIP_ENGINE_CHECK: '1', IMPECCABLE_SKIP_ENGINE_SOURCE_CHECK: '1' };
+// published engine assets, the engine source guard needs an engine tag the
+// fixture does not have, and the Loop & fallback matrix gate needs a built
+// engine binary. Most scenarios exercise none of them, so they start off;
+// each guard's own scenarios switch it back on through `env`.
+const ENGINE_GUARDS_OFF = {
+  IMPECCABLE_SKIP_ENGINE_CHECK: '1',
+  IMPECCABLE_SKIP_ENGINE_SOURCE_CHECK: '1',
+  IMPECCABLE_SKIP_LOOP_MATRIX: '1',
+};
+// The pre-launch copy check asks the account server whether sign-in is open.
+// A closed local port answers "no" at once, which is the state before launch.
+const ACCOUNT_OFF = { IMPECCABLE_ACCOUNT_URL: 'http://127.0.0.1:9' };
 
 function runRelease(cwd, ...args) {
   return runReleaseWith({}, cwd, ...args);
@@ -59,7 +67,7 @@ function runReleaseWith(env, cwd, ...args) {
       cwd,
       encoding: 'utf-8',
       timeout: 60000,
-      env: { ...process.env, ...ENGINE_GUARDS_OFF, ...env },
+      env: { ...process.env, ...ENGINE_GUARDS_OFF, ...ACCOUNT_OFF, ...env },
     });
     return { code: 0, stdout, stderr: '' };
   } catch (err) {
@@ -95,7 +103,7 @@ describe('release.mjs guards', () => {
     // (and check-engine-release.mjs imports fetch-engine.mjs), so stage them
     // too or the dry runs fail to resolve the modules instead of exercising
     // the guard.
-    for (const dep of ['check-engine-release.mjs', 'fetch-engine.mjs', 'sign-bundle.mjs', 'bundle-signing-keys.json']) {
+    for (const dep of ['check-engine-release.mjs', 'fetch-engine.mjs', 'sign-bundle.mjs', 'bundle-signing-keys.json', 'release-gates.mjs', 'loop-fallback-matrix.mjs']) {
       fs.copyFileSync(path.join(REPO_ROOT, 'scripts', dep), path.join(workDir, 'scripts', dep));
     }
     write('.claude-plugin/plugin.json', JSON.stringify({ name: 'impeccable', version: '1.2.3' }));
@@ -163,6 +171,41 @@ describe('release.mjs guards', () => {
     assert.match(stderr, /pins @impeccable\/cli-darwin-arm64@0\.1\.0.*expected 0\.2\.0/);
   });
 
+  it('engine: refuses when skill/scripts/VERSION disagrees with ENGINE_VERSION', () => {
+    write('skill/scripts/VERSION', '0.0.9\n');
+    git(workDir, 'add', 'skill/scripts/VERSION');
+    git(workDir, 'commit', '-m', 'stale skill engine pin');
+    git(workDir, 'push', 'origin', 'main');
+    const { code, stderr } = runRelease(workDir, 'engine');
+    assert.notEqual(code, 0);
+    assert.match(stderr, /skill\/scripts\/VERSION says 0\.0\.9; expected 0\.1\.0/);
+  });
+
+  it('engine: refuses when Cargo.toml [workspace.package] disagrees with ENGINE_VERSION', () => {
+    write('Cargo.toml', '[workspace]\nmembers = []\n\n[workspace.package]\nversion = "0.0.9"\n');
+    git(workDir, 'add', 'Cargo.toml');
+    git(workDir, 'commit', '-m', 'stale workspace version');
+    git(workDir, 'push', 'origin', 'main');
+    const { code, stderr } = runRelease(workDir, 'engine');
+    assert.notEqual(code, 0);
+    assert.match(stderr, /Cargo\.toml \[workspace\.package\] says 0\.0\.9; expected 0\.1\.0/);
+  });
+
+  it('engine: refuses when Cargo.toml [workspace.package] version is missing or unreadable', () => {
+    for (const [label, body] of [
+      ['missing version key', '[workspace]\nmembers = []\n\n[workspace.package]\nedition = "2021"\n'],
+      ['virtual workspace without workspace.package', '[workspace]\nmembers = []\n'],
+    ]) {
+      write('Cargo.toml', body);
+      git(workDir, 'add', 'Cargo.toml');
+      git(workDir, 'commit', '-m', label);
+      git(workDir, 'push', 'origin', 'main');
+      const { code, stderr } = runRelease(workDir, 'engine');
+      assert.notEqual(code, 0, label);
+      assert.match(stderr, /Cargo\.toml \[workspace\.package\] says \(missing\); expected 0\.1\.0/);
+    }
+  });
+
   it('engine: refuses with no Pro release key compiled in', () => {
     // Catches (launch review, 10 Nov): an engine tagged while scripts/cli-pro-release-keys.json
     // was {}, which ships a CLI where every Pro build fails its signature check.
@@ -192,6 +235,48 @@ describe('release.mjs guards', () => {
     const { code, stderr } = runRelease(workDir, 'engine');
     assert.notEqual(code, 0);
     assert.match(stderr, /no Pro release key.*invalid: "release-2"/);
+  });
+
+  // The lock guard runs real cargo against a one-crate workspace (no
+  // dependencies, so it never needs the network). Skipped without cargo.
+  const hasCargo = (() => {
+    try {
+      execFileSync('cargo', ['--version'], { stdio: 'ignore' });
+      return true;
+    } catch {
+      return false;
+    }
+  })();
+  const lockFixture = (lockedVersion) => {
+    write('Cargo.toml', '[package]\nname = "fx"\nversion = "0.1.1"\nedition = "2021"\n\n[workspace]\n');
+    write('src/lib.rs', '');
+    write('Cargo.lock', `# This file is automatically @generated by Cargo.\n# It is not intended for manual editing.\nversion = 4\n\n[[package]]\nname = "fx"\nversion = "${lockedVersion}"\n`);
+    git(workDir, 'add', '-A');
+    git(workDir, 'commit', '-q', '-m', 'workspace fixture');
+    git(workDir, 'push', '-q', 'origin', 'main');
+  };
+
+  it('engine: refuses a stale Cargo.lock before tagging, and passes a current one', { skip: !hasCargo && 'no cargo on PATH' }, () => {
+    lockFixture('0.1.0');
+    let r = runRelease(workDir, 'engine');
+    assert.notEqual(r.code, 0);
+    assert.match(r.stderr, /Cargo\.lock does not match the workspace manifests/);
+    assert.doesNotMatch(r.stdout, /Creating annotated tag/);
+    lockFixture('0.1.1');
+    r = runRelease(workDir, 'engine');
+    assert.equal(r.code, 0, r.stdout + r.stderr);
+    assert.match(r.stdout, /Cargo\.lock is current/);
+  });
+
+  it('engine: shows cargo\'s own error when the lock check fails for another reason', { skip: !hasCargo && 'no cargo on PATH' }, () => {
+    write('Cargo.toml', '[package]\nname = "fx"\nthis is not toml\n');
+    git(workDir, 'add', '-A');
+    git(workDir, 'commit', '-q', '-m', 'broken manifest');
+    git(workDir, 'push', '-q', 'origin', 'main');
+    const r = runRelease(workDir, 'engine');
+    assert.notEqual(r.code, 0);
+    assert.match(r.stderr, /Could not check Cargo\.lock/);
+    assert.doesNotMatch(r.stderr, /does not match the workspace manifests/);
   });
 
   it('engine: refuses when the tag already exists on origin', () => {
@@ -321,7 +406,7 @@ describe('release.mjs guards', () => {
     git(workDir, 'push', 'origin', 'main');
     assert.throws(() => execFileSync(process.execPath, ['scripts/release.mjs', 'skill'], {
       cwd: workDir, encoding: 'utf8', stdio: 'pipe',
-      env: { ...process.env, ...ENGINE_GUARDS_OFF, IMPECCABLE_SIGNING_KEY_REF: '' },
+      env: { ...process.env, ...ENGINE_GUARDS_OFF, ...ACCOUNT_OFF, IMPECCABLE_SIGNING_KEY_REF: '' },
     }), error => {
       assert.match(error.stderr, /Set IMPECCABLE_SIGNING_KEY_REF/);
       assert.doesNotMatch(error.stdout, /Creating annotated tag|Creating GitHub release/);
@@ -350,7 +435,7 @@ describe('release.mjs guards', () => {
     git(workDir, 'push', 'origin', 'main');
     assert.throws(() => execFileSync(process.execPath, ['scripts/release.mjs', 'skill'], {
       cwd: workDir, encoding: 'utf8', stdio: 'pipe',
-      env: { ...process.env, ...ENGINE_GUARDS_OFF },
+      env: { ...process.env, ...ENGINE_GUARDS_OFF, ...ACCOUNT_OFF },
     }), error => {
       assert.match(error.stderr, /Missing artifact: dist\/universal\.zip\.sig\.json/);
       assert.doesNotMatch(error.stderr, /UNEXPECTED_TAG_STEP/);
@@ -383,6 +468,159 @@ describe('release.mjs guards', () => {
     assert.equal(code, 0, stdout);
     assert.match(stdout, /CLI 9\.9\.9/);
     assert.match(stdout, /- \*\*New detect flags\.\*\*/);
+  });
+
+  // cli-v4.13.3's prerelease notes named Pro before launch. The entry is
+  // public the moment the tag is, so the words stop the release.
+  const preLaunchEntry = () => {
+    write('site/pages/changelog.astro', CHANGELOG.replace(
+      '<li><strong>New detect flags.</strong> Adds <code>--fast</code>.</li>',
+      '<li><strong>Designer.</strong> With Impeccable Pro, pick a variant once you sign in to your account.</li>',
+    ));
+    git(workDir, 'commit', '-qam', 'pre-launch words');
+    git(workDir, 'push', '-q', 'origin', 'main');
+  };
+
+  it('refuses release notes that name Pro or an account while sign-in is off', () => {
+    preLaunchEntry();
+    const { code, stderr, stdout } = runRelease(workDir, 'cli');
+    assert.equal(code, 1, stdout);
+    assert.match(stderr, /sign-in is not open yet/);
+    assert.match(stderr, /"Pro"/);
+    assert.match(stderr, /"sign in"/);
+    assert.match(stderr, /"account"/);
+    assert.match(stderr, /--allow-prelaunch-copy/);
+    assert.doesNotMatch(stdout, /Creating annotated tag/);
+  });
+
+  it('catches a sign-in split across source lines, by a tag or by &nbsp;', () => {
+    write('site/pages/changelog.astro', CHANGELOG.replace(
+      '<li><strong>New detect flags.</strong> Adds <code>--fast</code>.</li>',
+      '<li><strong>Designer.</strong> Once you sign\n      in, it connects.</li>\n    <li>Then sign <em>in</em> again, or log&nbsp;in.</li>',
+    ));
+    git(workDir, 'commit', '-qam', 'formatted pre-launch words');
+    git(workDir, 'push', '-q', 'origin', 'main');
+    const { code, stderr, stdout } = runRelease(workDir, 'cli');
+    assert.equal(code, 1, stdout);
+    assert.match(stderr, /item 2 "sign in"/);
+    assert.match(stderr, /item 3 "sign in"/);
+    assert.match(stderr, /item 3 "log in"/);
+  });
+
+  it('ships pre-launch words with --allow-prelaunch-copy, and says so', () => {
+    preLaunchEntry();
+    const { code, stdout } = runRelease(workDir, 'cli', '--allow-prelaunch-copy');
+    assert.equal(code, 0, stdout);
+    assert.match(stdout, /--allow-prelaunch-copy: shipping pre-launch words on purpose/);
+  });
+
+  it('passes an entry with no pre-launch words', () => {
+    const { code, stdout } = runRelease(workDir, 'cli');
+    assert.equal(code, 0, stdout);
+    assert.match(stdout, /names no Pro, account, sign-in or subscription/);
+  });
+
+  // --channel beta (REN-2897): released from an unmerged release/… branch, so
+  // main's copies stay on stable. `bump` stages the version on the branch.
+  const onReleaseBranch = (name, bump, fn) => {
+    git(workDir, 'checkout', '-q', '-b', name);
+    try {
+      if (bump) {
+        bump();
+        git(workDir, 'add', '-A');
+        git(workDir, 'commit', '-q', '-m', 'release bump');
+      }
+      git(workDir, 'push', '-q', '-u', 'origin', name);
+      return fn();
+    } finally {
+      git(workDir, 'checkout', '-q', '-f', 'main');
+      git(workDir, 'branch', '-q', '-D', name);
+      git(workDir, 'push', '-q', 'origin', `:refs/heads/${name}`);
+    }
+  };
+  const bumpSkill = () => {
+    write('.claude-plugin/plugin.json', JSON.stringify({ name: 'impeccable', version: '1.2.4' }));
+    write('.claude-plugin/marketplace.json', JSON.stringify({ plugins: [{ name: 'impeccable', version: '1.2.4' }] }));
+    write('site/pages/changelog.astro', CHANGELOG.replace('v1.2.3', 'v1.2.4'));
+  };
+  const bumpCli = (publishConfig) => () => {
+    const pkg = JSON.parse(fs.readFileSync(path.join(workDir, 'package.json'), 'utf8'));
+    pkg.version = '9.9.10';
+    if (publishConfig) pkg.publishConfig = publishConfig;
+    write('package.json', JSON.stringify(pkg));
+    write('site/pages/changelog.astro', CHANGELOG.replace('CLI v9.9.9', 'CLI v9.9.10'));
+  };
+
+  it('beta: dry-runs a skill release from its release branch as a prerelease', () => {
+    onReleaseBranch('release/skill-1.2.4', bumpSkill, () => {
+      const { code, stdout } = runRelease(workDir, 'skill', '--channel', 'beta');
+      assert.equal(code, 0, stdout);
+      assert.match(stdout, /release\/skill-1\.2\.4 is not on main/);
+      assert.match(stdout, /\[dry-run\] gh release create skill-v1\.2\.4 --title "Skill 1\.2\.4 \(beta\)"[^\n]+--prerelease --latest=false/);
+      assert.match(stdout, /skill:publish-pointer 1\.2\.4 --channel beta/);
+      assert.match(stdout, /Do not merge this release branch/);
+      assert.doesNotMatch(stdout, /impeccable\.style still serves/);
+    });
+  });
+
+  it('beta: refuses outside a release/… branch', () => {
+    const { code, stderr } = runRelease(workDir, 'skill', '--channel=beta');
+    assert.notEqual(code, 0);
+    assert.match(stderr, /runs from its release\/… branch, not main/);
+  });
+
+  it('beta: refuses a release branch whose HEAD is already on main', () => {
+    onReleaseBranch('release/skill-1.2.3', null, () => {
+      const { code, stderr } = runRelease(workDir, 'skill', '--channel', 'beta');
+      assert.notEqual(code, 0);
+      assert.match(stderr, /HEAD is already on main/);
+    });
+  });
+
+  it('beta: refuses when main already carries this version', () => {
+    // A branch ahead of main but at main's version: the bump already merged.
+    onReleaseBranch('release/skill-again', () => write('notes.txt', 'later commit'), () => {
+      const { code, stderr } = runRelease(workDir, 'skill', '--channel', 'beta');
+      assert.notEqual(code, 0);
+      assert.match(stderr, /main's \.claude-plugin\/plugin\.json already says 1\.2\.3/);
+    });
+  });
+
+  it('beta: the CLI refuses without publishConfig.tag beta, and passes with it', () => {
+    onReleaseBranch('release/cli-9.9.10', bumpCli(null), () => {
+      const { code, stderr } = runRelease(workDir, 'cli', '--channel', 'beta');
+      assert.notEqual(code, 0);
+      assert.match(stderr, /"publishConfig": \{"tag": "beta"\}/);
+    });
+    onReleaseBranch('release/cli-9.9.10', bumpCli({ tag: 'beta' }), () => {
+      const { code, stdout } = runRelease(workDir, 'cli', '--channel', 'beta');
+      assert.equal(code, 0, stdout);
+      assert.match(stdout, /npm publishes to the beta tag/);
+      assert.match(stdout, /--prerelease --latest=false/);
+      assert.match(stdout, /npm view impeccable@beta version should print 9\.9\.10/);
+      assert.doesNotMatch(stdout, /Run `npm publish` next/);
+    });
+  });
+
+  it('a stable CLI release refuses the beta publishConfig, which would publish to beta', () => {
+    bumpCli({ tag: 'beta' })();
+    git(workDir, 'add', '-A');
+    git(workDir, 'commit', '-q', '-m', 'beta publishConfig left on main');
+    git(workDir, 'push', '-q', 'origin', 'main');
+    const { code, stderr } = runRelease(workDir, 'cli');
+    assert.notEqual(code, 0);
+    assert.match(stderr, /npm publish would land on the beta tag/);
+  });
+
+  it('beta: refuses a channel on components that have none, and an unknown channel', () => {
+    for (const comp of ['engine', 'extension']) {
+      const { code, stderr } = runRelease(workDir, comp, '--channel', 'beta');
+      assert.notEqual(code, 0, comp);
+      assert.match(stderr, /has no channel/);
+    }
+    const { code, stderr } = runRelease(workDir, 'skill', '--channel', 'nightly');
+    assert.notEqual(code, 0);
+    assert.match(stderr, /Unknown channel "nightly"/);
   });
 
   it('refuses an unknown component', () => {
@@ -443,6 +681,36 @@ describe('release.mjs guards', () => {
     assert.match(stderr, /No changelog entry found for "Extension v3\.0\.0"/);
   });
 
+  // Catches an extension released with walk helpers older than the web app's (its stand-in and secret-typing fixes
+  // shipped nowhere): the release reads pristine main's PAGE_HELPERS_HASH and refuses any other.
+  it('extension: refuses walk helpers that differ from pristine main, and passes ones that match', () => {
+    const pristine = path.join(root, 'pristine');
+    const pristineOrigin = path.join(root, 'pristine-origin.git');
+    execFileSync('git', ['init', '--bare', pristineOrigin]);
+    fs.mkdirSync(path.join(pristine, 'src', 'outings'), { recursive: true });
+    git(pristine, 'init', '-b', 'main');
+    git(pristine, 'config', 'user.email', 'test@example.com');
+    git(pristine, 'config', 'user.name', 'Release Test');
+    fs.writeFileSync(path.join(pristine, 'src', 'outings', 'page-helpers.ts'), "export const PAGE_HELPERS_HASH = 'aaaa1111';\n");
+    git(pristine, 'add', '-A');
+    git(pristine, 'commit', '-m', 'helpers');
+    git(pristine, 'remote', 'add', 'origin', pristineOrigin);
+    git(pristine, 'push', '-u', 'origin', 'main');
+    const release = (hash) => {
+      write('site/pages/changelog.astro', `${CHANGELOG}<article>\n  <div class="changelog-version-header"><span class="cf-version">Extension v2.0.0</span></div>\n  <ul class="cf-items">\n    <li><strong>Walks.</strong> Fresh helpers.</li>\n  </ul>\n</article>\n`);
+      write('extension/walks/page-helpers.js', `export const HASH = '${hash}';\n`);
+      git(workDir, 'add', '-A');
+      git(workDir, 'commit', '-m', `helpers ${hash}`);
+      git(workDir, 'push', 'origin', 'main');
+      return runReleaseWith({ PRISTINE_DIR: pristine }, workDir, 'extension');
+    };
+    const stale = release('bbbb2222');
+    assert.equal(stale.code, 1);
+    assert.match(stale.stderr, /walk helpers bbbb2222, but pristine main has aaaa1111/);
+    const fresh = release('aaaa1111');
+    assert.match(fresh.stdout, /walk helpers aaaa1111 match pristine main/);
+  });
+
   it('refuses when a release artifact is missing', () => {
     fs.rmSync(path.join(workDir, 'dist/universal.zip'));
     git(workDir, 'add', '-A');
@@ -451,6 +719,96 @@ describe('release.mjs guards', () => {
     const { code, stderr } = runRelease(workDir, 'skill');
     assert.equal(code, 1);
     assert.match(stderr, /Missing artifact: dist\/universal\.zip/);
+  });
+
+  it('loop-fallback-matrix gate: refuses skill, cli, extension, and engine on failure and passes on green', () => {
+    const pristine = path.join(root, 'pristine-matrix');
+    const pristineOrigin = path.join(root, 'pristine-matrix-origin.git');
+    execFileSync('git', ['init', '--bare', pristineOrigin]);
+    fs.mkdirSync(path.join(pristine, 'src', 'outings'), { recursive: true });
+    git(pristine, 'init', '-b', 'main');
+    git(pristine, 'config', 'user.email', 'test@example.com');
+    git(pristine, 'config', 'user.name', 'Release Test');
+    fs.writeFileSync(path.join(pristine, 'src', 'outings', 'page-helpers.ts'), "export const PAGE_HELPERS_HASH = 'aaaa1111';\n");
+    git(pristine, 'add', '-A');
+    git(pristine, 'commit', '-m', 'helpers');
+    git(pristine, 'remote', 'add', 'origin', pristineOrigin);
+    git(pristine, 'push', '-u', 'origin', 'main');
+
+    write('site/pages/changelog.astro', `${CHANGELOG}<article>\n  <div class="changelog-version-header"><span class="cf-version">Extension v2.0.0</span></div>\n  <ul class="cf-items">\n    <li><strong>Walks.</strong> Fresh helpers.</li>\n  </ul>\n</article>\n`);
+    write('extension/walks/page-helpers.js', "export const HASH = 'aaaa1111';\n");
+    write('dist/extension-reviewer-test.zip', 'zip');
+    write('scripts/loop-fallback-matrix.mjs', 'console.log("CLI/MCP Loop & Fallback Matrix: 127/128 passed (1 failed)");\nprocess.exit(1);\n');
+    git(workDir, 'add', '-A');
+    git(workDir, 'commit', '-m', 'failing matrix stub');
+    git(workDir, 'push', 'origin', 'main');
+
+    const gateEnv = { IMPECCABLE_SKIP_LOOP_MATRIX: '', PRISTINE_DIR: pristine };
+    for (const comp of ['skill', 'cli', 'extension', 'engine']) {
+      const { code, stdout, stderr } = runReleaseWith(gateEnv, workDir, comp);
+      assert.equal(code, 1, `${comp} should refuse when matrix fails`);
+      assert.match(stderr, /127\/128 passed \(1 failed\)/);
+      assert.match(stderr, /Loop & fallback release gate failed/);
+      assert.doesNotMatch(stdout, /Creating annotated tag|Signing universal\.zip/);
+    }
+
+    write('scripts/loop-fallback-matrix.mjs', 'console.log("CLI/MCP Loop & Fallback Matrix: 128/128 passed (0 failed)");\n');
+    git(workDir, 'add', 'scripts/loop-fallback-matrix.mjs');
+    git(workDir, 'commit', '-m', 'passing matrix stub');
+    git(workDir, 'push', 'origin', 'main');
+
+    for (const comp of ['skill', 'cli', 'extension', 'engine']) {
+      const { code, stdout, stderr } = runReleaseWith(gateEnv, workDir, comp);
+      assert.equal(code, 0, `${comp} should pass when matrix passes:\n${stdout}\n${stderr}`);
+      assert.match(stdout, /CLI\/MCP Loop & Fallback Matrix: 128\/128 passed \(0 failed\)/);
+    }
+  });
+});
+
+describe('loop-fallback-matrix helpers', async () => {
+  const matrix = await import('../scripts/loop-fallback-matrix.mjs');
+
+  it('evaluates loop-applications status cleanly on Linux and macOS', () => {
+    const linuxOk = matrix.evaluateLoopApplicationsStatus({
+      status: 1,
+      stdout: JSON.stringify({
+        ok: false,
+        error: "Impeccable Loop is only available on macOS.\nYour agents can still use Impeccable's tools here: `npx impeccable loop connect --mcp-only`.",
+      }),
+      platform: 'linux',
+      appInRoot: false,
+      requireSystemApp: false,
+    });
+    assert.equal(linuxOk.ok, true);
+    assert.match(linuxOk.unobserved, /non-macOS host/);
+
+    const linuxRequireApp = matrix.evaluateLoopApplicationsStatus({
+      status: 1,
+      stdout: JSON.stringify({ ok: false, error: 'Impeccable Loop is only available on macOS.' }),
+      platform: 'linux',
+      appInRoot: false,
+      requireSystemApp: true,
+    });
+    assert.equal(linuxRequireApp.ok, false);
+
+    const macPresent = matrix.evaluateLoopApplicationsStatus({
+      status: 0,
+      stdout: JSON.stringify({ loop: { installed: true } }),
+      platform: 'darwin',
+      appInRoot: true,
+      requireSystemApp: true,
+    });
+    assert.equal(macPresent.ok, true);
+    assert.equal(macPresent.unobserved, undefined);
+
+    const macMissing = matrix.evaluateLoopApplicationsStatus({
+      status: 0,
+      stdout: JSON.stringify({ loop: { installed: false } }),
+      platform: 'darwin',
+      appInRoot: true,
+      requireSystemApp: false,
+    });
+    assert.equal(macMissing.ok, false);
   });
 });
 

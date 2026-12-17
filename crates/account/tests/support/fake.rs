@@ -19,6 +19,10 @@ pub struct Knobs {
     pub entitled: bool,
     pub access_ttl: u64,
     pub omit_token_scope: bool,
+    /// When set, `POST /oauth/token` emits this `"sub"` value (default: `"user-1"`).
+    pub sub: Option<String>,
+    /// When true, `POST /oauth/token` omits `"sub"` entirely (simulates older servers).
+    pub omit_token_sub: bool,
     /// Design health switched on: `scopes_supported` lists `health:write`
     /// and the two `/cli/v1/health` routes answer (404 otherwise).
     pub health: bool,
@@ -26,14 +30,31 @@ pub struct Knobs {
     pub setup_denied: bool,
     pub taste: bool,
     pub taste_denied: bool,
+    /// Service runs Taste as an opt-in beta (`impeccable_taste_beta: true`).
+    pub taste_beta: bool,
+    /// When `taste_beta` is true, whether this person opted into Taste beta on
+    /// the server (so `/app/oauth/authorize` grants `taste:read` on consent).
+    pub taste_beta_joined: bool,
     pub foundations: bool,
     pub foundations_denied: bool,
     pub design: bool,
     pub design_denied: bool,
+    pub design_read: bool,
+    pub design_read_denied: bool,
     pub critiques: bool,
     pub critiques_denied: bool,
+    /// When true, OAuth metadata advertises `impeccable_critique_uploads: false`.
+    pub critique_uploads_off: bool,
+    /// When true, OAuth metadata omits `impeccable_critique_uploads` entirely (simulates older servers).
+    pub critique_uploads_omitted: bool,
     /// `scopes_supported` lists `worlds:read`.
     pub worlds: bool,
+    /// The service's CLI sign-in also serves /mcp (`impeccable_cli_mcp`), listing the MCP scopes.
+    pub cli_mcp: bool,
+    /// The service stops offering sign-in (`impeccable_sign_in_open` false), as production does before launch.
+    pub sign_in_closed: bool,
+    /// Journeys switched on: `scopes_supported` lists `journeys:start`.
+    pub journeys: bool,
     /// The grant lacks `health:write` (the person unchecked it): uploads 403.
     pub health_denied: bool,
     /// Extra routes, answered before the built-in ones:
@@ -43,6 +64,8 @@ pub struct Knobs {
     pub gates: HashMap<String, Arc<Gate>>,
     /// Scopes the next token renewals no longer grant.
     pub refresh_drops: Vec<&'static str>,
+    /// The path metadata names as `revocation_endpoint` (default `/oauth/revoke`); both paths answer.
+    pub revocation_path: Option<String>,
 }
 
 /// Holds a response until [`Gate::open`].
@@ -65,21 +88,46 @@ impl Gate {
 #[derive(Default)]
 pub struct Record {
     pub hits: HashMap<String, usize>,
+    /// Requests that used a sign-in: a bearer token, or a refresh token at `/oauth/token`.
+    pub signed: usize,
+    pub taste_calls: Vec<serde_json::Value>,
     pub taste_reads: Vec<(String, Option<String>)>,
     pub revoked: Vec<String>,
+    /// The `successor_token` each revoke named, if any, in `revoked`'s order.
+    pub successors: Vec<Option<String>>,
+    /// The path each revoke was sent to, in `revoked`'s order.
+    pub revoke_paths: Vec<String>,
+    /// The `reason` each revoke gave, if any, in `revoked`'s order.
+    pub reasons: Vec<Option<String>>,
     /// The `scope` of each authorize request.
     pub scopes: Vec<String>,
     /// Each health upload that passed the service's checks.
     pub scans: Vec<serde_json::Value>,
     pub foundations: Vec<serde_json::Value>,
     pub critiques: Vec<serde_json::Value>,
+    pub captures: Vec<serde_json::Value>,
+    capture_reservations: HashMap<String, (String, usize, bool)>,
+    /// Each prototype record, as `POST /cli/v1/prototypes` parsed it.
+    pub prototypes: Vec<serde_json::Value>,
     /// Each body the service refused, with why.
     pub refused: Vec<(String, serde_json::Value)>,
     pub forgets: usize,
     pub setups: Vec<serde_json::Value>,
     /// The `Impeccable-Project` header of each setup read (`GET /cli/v1/setup`).
     pub setup_projects: Vec<Option<String>>,
+    /// The `Impeccable-Project` header of each MCP call (`POST /mcp`).
+    pub mcp_projects: Vec<Option<String>>,
     pub designs: Vec<serde_json::Value>,
+    /// Each `GET /cli/v1/design/file`: `(Impeccable-Project, If-None-Match)`.
+    pub design_file_reads: Vec<(Option<String>, Option<String>)>,
+    /// The query of each browser landing on Your setup.
+    pub setup_landings: Vec<String>,
+    /// The query of each `GET /cli/v1/agents`.
+    pub agents_reads: Vec<String>,
+    /// Each `GET /v1/worlds/roll`: `(query, X-Impeccable-Client, X-Impeccable-Telemetry, had_bearer)`.
+    pub world_rolls: Vec<(String, Option<String>, Option<String>, bool)>,
+    /// Each JSON body sent to an extra route ([`Fake::route`]), with its path.
+    pub bodies: Vec<(String, serde_json::Value)>,
     codes: HashMap<String, (String, String, String)>,
     grant_scopes: HashMap<u64, String>,
     live_refresh: HashSet<String>,
@@ -155,6 +203,10 @@ impl Fake {
         *self.record.lock().unwrap().hits.get(path).unwrap_or(&0)
     }
 
+    pub fn signed_requests(&self) -> usize {
+        self.record.lock().unwrap().signed
+    }
+
     pub fn route(
         &self,
         method: &str,
@@ -200,6 +252,10 @@ impl Fake {
     /// An env for one test: a fresh IMPECCABLE_HOME, this service, the file backend.
     pub fn env(&self, name: &str) -> HashMap<String, String> {
         let home = temp_home(name);
+        // Someone who installed the skill already, globally: `login` only signs them in.
+        let skill = home.join(".claude/skills/impeccable");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "---\nname: impeccable\nversion: 9.9.9\n---\n").unwrap();
         HashMap::from([
             (
                 "IMPECCABLE_HOME".to_string(),
@@ -211,6 +267,13 @@ impl Fake {
                 "file".to_string(),
             ),
             ("HOME".to_string(), home.to_string_lossy().into_owned()),
+            // The binary refuses any agent configuration under the real home (its test guard).
+            ("IMPECCABLE_TEST_REAL_HOME".to_string(), std::env::var("HOME").unwrap_or_default()),
+            // A loaded Windows runner has taken over git's 2 s to answer (REN-2117).
+            (
+                "IMPECCABLE_TEST_GIT_DEADLINE_MS".to_string(),
+                "15000".to_string(),
+            ),
             // Windows allows the file backend only inside the user profile.
             (
                 "USERPROFILE".to_string(),
@@ -242,7 +305,7 @@ pub fn browser(url: &str) {
     });
 }
 
-fn b64(bytes: &[u8]) -> String {
+pub fn b64(bytes: &[u8]) -> String {
     use base64::Engine;
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
@@ -281,8 +344,18 @@ fn serve(mut stream: TcpStream, issuer: &str, knobs: &Mutex<Knobs>, record: &Mut
         .hits
         .entry(path.to_string())
         .or_default() += 1;
+    if path == "/app/-/setup" {
+        record.lock().unwrap().setup_landings.push(query.to_string());
+    }
+    if path == "/cli/v1/agents" {
+        assert_eq!(headers.get("user-agent").map(String::as_str), Some(concat!("impeccable/", env!("CARGO_PKG_VERSION"))));
+        record.lock().unwrap().agents_reads.push(query.to_string());
+    }
     if path == "/cli/v1/taste" {
         record.lock().unwrap().taste_reads.push((query.to_string(), headers.get("if-none-match").cloned()));
+    }
+    if path == "/cli/v1/taste/calls" {
+        record.lock().unwrap().taste_calls.push(serde_json::from_slice(&body).unwrap());
     }
     let q: HashMap<String, String> = url::form_urlencoded::parse(query.as_bytes())
         .into_owned()
@@ -292,15 +365,26 @@ fn serve(mut stream: TcpStream, issuer: &str, knobs: &Mutex<Knobs>, record: &Mut
         .get("authorization")
         .and_then(|a| a.strip_prefix("Bearer "))
         .map(str::to_string);
+    if bearer.is_some() || form.contains_key("refresh_token") {
+        record.lock().unwrap().signed += 1;
+    }
 
-    let custom = knobs
-        .lock()
-        .unwrap()
-        .routes
-        .get(&(method.clone(), path.to_string()))
-        .cloned();
+    let custom = {
+        let k = knobs.lock().unwrap();
+        k.routes.get(&(method.clone(), target.to_string()))
+            .or_else(|| k.routes.get(&(method.clone(), path.to_string()))).cloned()
+    };
     if method == "GET" && path == "/cli/v1/setup" {
         record.lock().unwrap().setup_projects.push(headers.get("impeccable-project").cloned());
+    }
+    if method == "GET" && path == "/cli/v1/design/file" {
+        record.lock().unwrap().design_file_reads.push((
+            headers.get("impeccable-project").cloned(),
+            headers.get("if-none-match").cloned(),
+        ));
+    }
+    if method == "POST" && path == "/mcp" {
+        record.lock().unwrap().mcp_projects.push(headers.get("impeccable-project").cloned());
     }
     let (status, extra, out): (u16, Vec<(String, String)>, Vec<u8>) = if let Some(c) = custom {
         let authorized = bearer
@@ -309,17 +393,138 @@ fn serve(mut stream: TcpStream, issuer: &str, knobs: &Mutex<Knobs>, record: &Mut
         if path.starts_with("/cli/") && !authorized {
             (401, vec![], vec![])
         } else {
+            if let Ok(sent) = serde_json::from_slice(&body) {
+                record.lock().unwrap().bodies.push((path.to_string(), sent));
+            }
             c
         }
     } else {
         match (method.as_str(), path) {
-            ("GET", "/.well-known/oauth-authorization-server") => json(
-                200,
-                serde_json::json!({
+            ("POST", _) if path.starts_with("/cli/v1/critiques/") && path.contains("/captures") => {
+                let (enabled, denied) = {
+                    let k = knobs.lock().unwrap();
+                    (k.critiques, k.critiques_denied)
+                };
+                let mut r = record.lock().unwrap();
+                if !enabled {
+                    (404, vec![], vec![])
+                } else if !bearer.as_ref().is_some_and(|t| r.access.contains(t)) {
+                    (401, vec![], vec![])
+                } else if denied || !r.has_scope(bearer.as_deref(), "critiques:write") {
+                    (403, vec![], vec![])
+                } else if method == "POST" && path == "/cli/v1/critiques/captures" {
+                    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(v.as_object().unwrap().len(), 3);
+                    assert_eq!(v["contentType"], "image/webp");
+                    let hash = v["sha256"].as_str().unwrap();
+                    assert!(hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+                    let bytes = v["bytes"].as_u64().unwrap() as usize;
+                    assert!((12..=300 * 1024).contains(&bytes));
+                    let held = r.capture_reservations.iter().find(|(_, (h, _, done))| h == hash && *done).map(|(k, _)| k.clone());
+                    if let Some(key) = held {
+                        json(200, serde_json::json!({"key": key}))
+                    } else {
+                        let key = format!("frame-{}", r.capture_reservations.len());
+                        r.capture_reservations.insert(key.clone(), (hash.to_string(), bytes, false));
+                        json(200, serde_json::json!({"key": key, "uploadUrl": format!("{issuer}/cli/v1/critiques/captures/{key}")}))
+                    }
+                } else if path.starts_with("/cli/v1/critiques/captures/") {
+                    let key = path.strip_prefix("/cli/v1/critiques/captures/").unwrap();
+                    let (hash, size, done) = r.capture_reservations.get_mut(key).expect("reserved key");
+                    assert_eq!(headers.get("content-type").map(String::as_str), Some("image/webp"));
+                    assert_eq!(headers["content-length"].parse::<usize>().unwrap(), body.len());
+                    assert_eq!(*size, body.len());
+                    assert!(body.len() <= 300 * 1024 && body.len() >= 12);
+                    assert_eq!(&body[..4], b"RIFF");
+                    assert_eq!(&body[8..12], b"WEBP");
+                    assert_eq!(*hash, sha256_hex(&body));
+                    *done = true;
+                    json(200, serde_json::json!({"key": key}))
+                } else {
+                    let id = path.strip_prefix("/cli/v1/critiques/").unwrap().strip_suffix("/captures").unwrap();
+                    if !r.critiques.iter().any(|c| c["critiqueId"] == id) {
+                        json(404, serde_json::json!({}))
+                    } else {
+                        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(v.as_object().unwrap().len(), 1);
+                        let captures = v["captures"].as_array().unwrap();
+                        assert!((1..=8).contains(&captures.len()));
+                        for c in captures {
+                            assert!(c.as_object().unwrap().keys().all(|k| ["key", "viewport", "width", "height", "label"].contains(&k.as_str())));
+                            assert!(r.capture_reservations.get(c["key"].as_str().unwrap()).is_some_and(|(_, _, done)| *done));
+                            assert!(matches!(c["viewport"].as_str(), Some("desktop" | "phone")));
+                            assert!(c["width"].as_u64().is_some_and(|n| n > 0));
+                            assert!(c["height"].as_u64().is_some_and(|n| n > 0));
+                            if let Some(label) = c.get("label") { assert!(label.as_str().is_some_and(|s| !s.is_empty())); }
+                            r.captures.push(c.clone());
+                        }
+                        json(200, serde_json::json!({"attached": captures.len()}))
+                    }
+                }
+            }
+
+            ("GET", "/v1/worlds/roll") => {
+                let client_hdr = headers.get("x-impeccable-client").cloned();
+                let tel_hdr = headers.get("x-impeccable-telemetry").cloned();
+                let has_auth_header = headers.contains_key("authorization");
+                let mut r = record.lock().unwrap();
+                r.world_rolls.push((query.to_string(), client_hdr, tel_hdr, bearer.is_some()));
+                let invalid_auth = has_auth_header
+                    && !bearer.as_ref().is_some_and(|t| r.access.contains(t));
+                let pro = !invalid_auth
+                    && knobs.lock().unwrap().entitled
+                    && r.has_scope(bearer.as_deref(), "worlds:read");
+                drop(r);
+                if invalid_auth {
+                    (401, vec![("www-authenticate".into(), "Bearer".into())], vec![])
+                } else {
+                    let (id, form, approved, catalog, board, hero) = if pro {
+                        (
+                            "airbrushed-night-garden-stage-poster",
+                            "Airbrushed Night Garden Stage Poster",
+                            370,
+                            628,
+                            "https://impeccable.style/worlds/cards/airbrushed-night-garden-stage-poster-sm.webp",
+                            "https://impeccable.style/worlds/cards/airbrushed-night-garden-stage-poster-hero-sm.webp",
+                        )
+                    } else {
+                        (
+                            "swiss-grid-specimen",
+                            "Swiss Grid Specimen",
+                            306,
+                            564,
+                            "https://impeccable.style/worlds/cards/swiss-grid-specimen.webp",
+                            "https://impeccable.style/worlds/cards/swiss-grid-specimen-hero.webp",
+                        )
+                    };
+                    json(
+                        200,
+                        serde_json::json!({
+                            "poolRevision": "abcdef012345",
+                            "handId": "0123456789abcdef0123456789abcdef",
+                            "approvedCount": approved,
+                            "catalogCount": catalog,
+                            "challengers": [{
+                                "id": id,
+                                "form": form,
+                                "spark": "Test spark",
+                                "system": ["Rule one"],
+                                "webLeverage": "Test web leverage",
+                                "cardBoard": board,
+                                "cardHero": hero,
+                            }],
+                            "compositions": [],
+                        }),
+                    )
+                }
+            }
+
+            ("GET", "/.well-known/oauth-authorization-server") => {
+                let mut doc = serde_json::json!({
                     "issuer": issuer,
                     "authorization_endpoint": format!("{issuer}/app/oauth/authorize"),
                     "token_endpoint": format!("{issuer}/oauth/token"),
-                    "revocation_endpoint": format!("{issuer}/oauth/revoke"),
+                    "revocation_endpoint": revocation_endpoint(issuer, knobs),
                     "code_challenge_methods_supported": ["S256"],
                     "authorization_response_iss_parameter_supported": true,
                     "scopes_supported": ({
@@ -330,12 +535,30 @@ fn serve(mut stream: TcpStream, issuer: &str, knobs: &Mutex<Knobs>, record: &Mut
                         if k.foundations { scopes.push("foundations:write"); }
                         if k.taste { scopes.push("taste:read"); }
                         if k.design { scopes.push("design:write"); }
+                        if k.design_read { scopes.push("design:read"); }
                         if k.critiques { scopes.push("critiques:write"); }
                         if k.worlds { scopes.push("worlds:read"); }
+                        if k.journeys { scopes.push("journeys:start"); }
+                        if k.cli_mcp {
+                            for s in ["needs-you:read", "needs-you:write", "personas:read", "personas:write", "taste:read", "taste:write", "journeys:start", "artifacts:write"] {
+                                if !scopes.contains(&s) { scopes.push(s); }
+                            }
+                        }
                         scopes
                     }),
-                }),
-            ),
+                    "impeccable_cli_mcp": knobs.lock().unwrap().cli_mcp,
+                    "impeccable_taste_beta": knobs.lock().unwrap().taste_beta,
+                    "impeccable_sign_in_open": !knobs.lock().unwrap().sign_in_closed,
+                });
+                let (off, omitted) = {
+                    let k = knobs.lock().unwrap();
+                    (k.critique_uploads_off, k.critique_uploads_omitted)
+                };
+                if !omitted {
+                    doc["impeccable_critique_uploads"] = serde_json::Value::Bool(!off);
+                }
+                json(200, doc)
+            }
             ("GET", "/app/oauth/authorize") => {
                 let redirect = q.get("redirect_uri").cloned().unwrap_or_default();
                 let scope = q.get("scope").cloned().unwrap_or_default();
@@ -349,9 +572,12 @@ fn serve(mut stream: TcpStream, issuer: &str, knobs: &Mutex<Knobs>, record: &Mut
                         "critiques:write" => k.critiques,
                         "setup:write" => k.setup,
                         "foundations:write" => k.foundations,
-                        "taste:read" => k.taste,
+                        "taste:read" => k.taste || k.cli_mcp,
                         "design:write" => k.design,
+                        "design:read" => k.design_read,
                         "worlds:read" => k.worlds,
+                        "journeys:start" => k.journeys || k.cli_mcp,
+                        "needs-you:read" | "needs-you:write" | "personas:read" | "personas:write" | "taste:write" | "artifacts:write" => k.cli_mcp,
                         _ => false,
                     })
                 };
@@ -374,19 +600,31 @@ fn serve(mut stream: TcpStream, issuer: &str, knobs: &Mutex<Knobs>, record: &Mut
                         (
                             q["code_challenge"].clone(),
                             redirect.clone(),
-                            scope
-                                .split_whitespace()
-                                .filter(|s| match *s {
-                                    "health:write" => !k.health_denied,
-                                    "setup:write" => !k.setup_denied,
-                                    "foundations:write" => !k.foundations_denied,
-                                    "taste:read" => !k.taste_denied,
-                                    "design:write" => !k.design_denied,
-                                    "critiques:write" => !k.critiques_denied,
-                                    _ => true,
-                                })
-                                .collect::<Vec<_>>()
-                                .join(" "),
+                            {
+                                let mut granted: Vec<&str> = scope
+                                    .split_whitespace()
+                                    .filter(|s| match *s {
+                                        "health:write" => !k.health_denied,
+                                        "setup:write" => !k.setup_denied,
+                                        "foundations:write" => !k.foundations_denied,
+                                        "taste:read" => !k.taste_denied && (!k.taste_beta || k.taste_beta_joined),
+                                        "taste:write" => !k.taste_denied && (!k.taste_beta || k.taste_beta_joined),
+                                        "design:write" => !k.design_denied,
+                                        "design:read" => !k.design_read_denied,
+                                        "critiques:write" => !k.critiques_denied,
+                                        _ => true,
+                                    })
+                                    .collect();
+                                if k.taste_beta && k.taste_beta_joined && !k.taste_denied {
+                                    if !granted.contains(&"taste:read") {
+                                        granted.push("taste:read");
+                                    }
+                                    if k.cli_mcp && !granted.contains(&"taste:write") {
+                                        granted.push("taste:write");
+                                    }
+                                }
+                                granted.join(" ")
+                            },
                         ),
                     );
                     let mut loc = url::Url::parse(&redirect).unwrap();
@@ -403,11 +641,14 @@ fn serve(mut stream: TcpStream, issuer: &str, knobs: &Mutex<Knobs>, record: &Mut
                 }
             }
             ("POST", "/oauth/token") => token(&form, issuer, knobs, record),
-            ("POST", "/oauth/revoke") => {
+            ("POST", p) if p == "/oauth/revoke" || knobs.lock().unwrap().revocation_path.as_deref() == Some(p) => {
                 let token = form.get("token").cloned().unwrap_or_default();
                 let mut r = record.lock().unwrap();
+                r.revoke_paths.push(p.to_string());
                 r.end_grant_of(&token);
                 r.revoked.push(token);
+                r.successors.push(form.get("successor_token").cloned());
+                r.reasons.push(form.get("reason").cloned());
                 (200, vec![], vec![])
             }
             ("GET", "/cli/v1/entitlement") => {
@@ -484,18 +725,20 @@ fn serve(mut stream: TcpStream, issuer: &str, knobs: &Mutex<Knobs>, record: &Mut
                     ]
                     .into();
                     assert!(
-                        keys.is_superset(&required) && keys.len() <= required.len() + 1,
+                        keys.is_superset(&required) && keys.len() <= required.len() + 2,
                         "{keys:?}"
                     );
                     assert!(
-                        keys.iter().all(|k| required.contains(k) || *k == "label"),
+                        keys.iter().all(|k| required.contains(k) || ["label", "was"].contains(k)),
                         "{keys:?}"
                     );
+                    assert!(valid_was(&v), "{v}");
                     assert_eq!(v["version"], 1);
                     assert_eq!(v["scanId"].as_str().unwrap().len(), 36);
                     assert_eq!(v["repoKey"].as_str().unwrap().len(), 64);
                     assert!(v["productType"].is_null());
                     assert!(v["scannedAt"].as_str().unwrap().ends_with('Z'));
+                    assert!(parse_label(v.get("label")).is_ok(), "{v}");
                     // The service refuses the whole upload over one unknown id.
                     for (id, state) in v["items"].as_object().unwrap() {
                         assert!(FOUNDATION_IDS.contains(&id.as_str()), "{id}");
@@ -536,9 +779,11 @@ fn serve(mut stream: TcpStream, issuer: &str, knobs: &Mutex<Knobs>, record: &Mut
                         "changedAt",
                         "text",
                         "sidecar",
-                        "label"
+                        "label",
+                        "was"
                     ]
                     .contains(&k.as_str())));
+                    assert!(valid_was(&v), "{v}");
                     assert_eq!(v["version"], 1);
                     assert_eq!(v["repoKey"].as_str().unwrap().len(), 64);
                     assert_eq!(v["uploadId"].as_str().unwrap().len(), 36);
@@ -563,7 +808,7 @@ fn serve(mut stream: TcpStream, issuer: &str, knobs: &Mutex<Knobs>, record: &Mut
                     }
                 }
             }
-            ("POST", "/cli/v1/critiques" | "/cli/v1/critiques/forget") => {
+            ("POST", "/cli/v1/critiques" | "/cli/v1/critiques/forget" | "/cli/v1/prototypes") => {
                 let k = knobs.lock().unwrap();
                 if !k.critiques {
                     (404, vec![], vec![])
@@ -581,6 +826,19 @@ fn serve(mut stream: TcpStream, issuer: &str, knobs: &Mutex<Knobs>, record: &Mut
                     (403, vec![], vec![])
                 } else if path.ends_with("/forget") {
                     json(200, serde_json::json!({"forgot": 1}))
+                } else if path.ends_with("/prototypes") {
+                    // As the service parses it: these keys only, nothing of the variants.
+                    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let o = v.as_object().unwrap();
+                    assert!(o.keys().all(|k| ["prototypeId", "target", "repoKey", "variants", "createdAt", "was"].contains(&k.as_str())), "{v}");
+                    assert!(valid_was(&v) && (v.get("was").is_none() || v.get("repoKey").is_some()), "{v}");
+                    assert_eq!(v["prototypeId"].as_str().unwrap().split('-').map(str::len).collect::<Vec<_>>(), [8, 4, 4, 4, 12]);
+                    assert!((1..=24).contains(&v["variants"].as_u64().unwrap()));
+                    assert!(v["createdAt"].as_str().unwrap().ends_with('Z'));
+                    let mut r = record.lock().unwrap();
+                    let repeat = r.prototypes.iter().any(|p| p["prototypeId"] == v["prototypeId"]);
+                    r.prototypes.push(v);
+                    json(200, serde_json::json!({"outcome": if repeat { "repeat" } else { "recorded" }}))
                 } else {
                     let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
                     let allowed = [
@@ -588,13 +846,19 @@ fn serve(mut stream: TcpStream, issuer: &str, knobs: &Mutex<Knobs>, record: &Mut
                         "critiqueId",
                         "createdAt",
                         "target",
+                        "title",
                         "repoKey",
                         "label",
+                        "branch",
+                        "headSha",
+                        "pr",
                         "score",
                         "na",
                         "heuristics",
                         "counts",
                         "body",
+                        "kind",
+                        "was",
                     ];
                     assert!(v
                         .as_object()
@@ -604,8 +868,27 @@ fn serve(mut stream: TcpStream, issuer: &str, knobs: &Mutex<Knobs>, record: &Mut
                     assert_eq!(v["version"], 1);
                     let na = v["na"].as_array().unwrap();
                     let max = v["score"]["max"].as_u64().unwrap();
-                    assert_eq!(max, 4 * (10 - na.len() as u64));
+                    // As the service parses it: an audit is out of 20 with nothing n/a.
+                    match v.get("kind").and_then(|k| k.as_str()) {
+                        Some("audit") => assert!(max == 20 && na.is_empty()),
+                        None => assert_eq!(max, 4 * (10 - na.len() as u64)),
+                        Some(other) => panic!("unknown kind {other}"),
+                    }
                     assert!(v["score"]["total"].as_u64().unwrap() <= max);
+                    // As the service parses it: all ten rows, n/a as null, adding up to the total.
+                    if let Some(rows) = v["heuristics"].as_array() {
+                        assert_eq!(rows.len(), 10);
+                        let mut sum = 0;
+                        for (i, row) in rows.iter().enumerate() {
+                            assert_eq!(row["n"].as_u64(), Some(i as u64 + 1));
+                            if na.contains(&row["n"]) {
+                                assert!(row["score"].is_null());
+                            } else {
+                                sum += row["score"].as_u64().filter(|s| *s <= 4).unwrap();
+                            }
+                        }
+                        assert_eq!(sum, v["score"]["total"].as_u64().unwrap());
+                    }
                     for k in ["p0", "p1"] {
                         assert!(v["counts"][k].as_u64().unwrap() <= 100);
                     }
@@ -623,8 +906,13 @@ fn serve(mut stream: TcpStream, issuer: &str, knobs: &Mutex<Knobs>, record: &Mut
                             serde_json::json!({"error": "invalid_request", "field": field}),
                         )
                     } else {
-                        record.lock().unwrap().critiques.push(v);
-                        json(200, serde_json::json!({"outcome": "recorded"}))
+                        let n = {
+                            let mut r = record.lock().unwrap();
+                            r.critiques.push(v);
+                            r.critiques.len()
+                        };
+                        // As the service answers while the critiques page is served.
+                        json(200, serde_json::json!({"outcome": "recorded", "url": format!("{issuer}/app/-/critiques?report=fake{n}")}))
                     }
                 }
             }
@@ -716,9 +1004,15 @@ fn token(
     {
         return json(400, serde_json::json!({ "error": "invalid_target" }));
     }
-    let (ttl, omit_scope, drops) = {
+    let (ttl, omit_scope, drops, sub, omit_sub) = {
         let k = knobs.lock().unwrap();
-        (k.access_ttl, k.omit_token_scope, k.refresh_drops.clone())
+        (
+            k.access_ttl,
+            k.omit_token_scope,
+            k.refresh_drops.clone(),
+            k.sub.clone(),
+            k.omit_token_sub,
+        )
     };
     let mut r = record.lock().unwrap();
     let grant = match form.get("grant_type").map(String::as_str) {
@@ -771,6 +1065,9 @@ fn token(
     r.access.insert(access.clone());
     r.live_refresh.insert(refresh.clone());
     let mut answer = serde_json::json!({ "access_token": access, "token_type": "Bearer", "expires_in": ttl, "refresh_token": refresh, "scope": r.grant_scopes.get(&grant).cloned().unwrap_or_default() });
+    if !omit_sub {
+        answer["sub"] = serde_json::json!(sub.as_deref().unwrap_or("user-1"));
+    }
     if omit_scope {
         answer.as_object_mut().unwrap().remove("scope");
     }
@@ -896,7 +1193,31 @@ fn parse_critique_label(body: &serde_json::Value) -> Result<(), &'static str> {
     {
         return Err("label");
     }
+    // Where a local critique ran (REN-2377): each refused by its own name, each only with repoKey.
+    let keyed = body.get("repoKey").is_some_and(|v| !v.is_null());
+    if let Some(b) = body.get("branch") {
+        let ok = b.as_str().is_some_and(|b| (1..=255).contains(&b.chars().count()) && !b.chars().any(char::is_control));
+        if !ok || !keyed { return Err("branch"); }
+    }
+    if let Some(h) = body.get("headSha") {
+        let ok = h.as_str().is_some_and(|h| matches!(h.len(), 40 | 64) && h.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)));
+        if !ok || !keyed { return Err("headSha"); }
+    }
+    if let Some(n) = body.get("pr") {
+        if !n.as_u64().is_some_and(|n| n >= 1) || !keyed { return Err("pr"); }
+    }
+    if !valid_was(body) || (body.get("was").is_some() && !keyed) {
+        return Err("was");
+    }
     Ok(())
+}
+
+/// pristine#8070 (REN-2047): `was` is optional, and when present it is the
+/// 64-hex lowercase key the repository had before it gained an origin.
+fn valid_was(body: &serde_json::Value) -> bool {
+    body.get("was").is_none_or(|w| {
+        w.as_str().is_some_and(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)))
+    })
 }
 
 /// The service's `parseScan` (pristine src/health/payload.ts, REN-1559 v1),
@@ -928,9 +1249,13 @@ pub fn parse_scan(b: &serde_json::Value) -> Result<(), &'static str> {
         "fingerprints",
         "truncated",
         "label",
+        "was",
     ];
     if o.keys().any(|k| !KEYS.contains(&k.as_str())) {
         return Err("unknown field");
+    }
+    if !valid_was(b) {
+        return Err("was");
     }
     if b["version"] != 1 { return Err("version"); }
     if b["coverage"] != "full" { return Err("coverage"); }
@@ -1038,3 +1363,9 @@ const FOUNDATION_IDS: &[&str] = &[
     "no-giant-files",
     "current-dependencies",
 ];
+
+/// The revocation endpoint metadata names, with the lock released before the caller's next one.
+fn revocation_endpoint(issuer: &str, knobs: &Mutex<Knobs>) -> String {
+    let path = knobs.lock().unwrap().revocation_path.clone();
+    format!("{issuer}{}", path.as_deref().unwrap_or("/oauth/revoke"))
+}

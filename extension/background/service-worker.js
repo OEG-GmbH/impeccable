@@ -1,19 +1,16 @@
 /**
- * Impeccable DevTools Extension - Service Worker
+ * Impeccable extension - Service Worker
  *
- * Routes messages between popup, DevTools panel, and content scripts.
- * Maintains per-tab state and updates the badge. Also owns the offscreen
- * document that hosts the WebAssembly rule core (a background-page iframe in
- * Firefox): the content script measures the page (a snapshot), that document
- * runs the rules over it, and the content script draws the result. Neither the
- * popup nor the DevTools panel see any of that; their messages are unchanged.
+ * Routes messages between the detector (Chrome's side panel, Firefox's popup:
+ * popup/popup.js) and content scripts. Maintains per-tab state and updates the
+ * badge. Also owns the offscreen document that hosts the WebAssembly rule core
+ * (a background-page iframe in Firefox): the content script measures the page
+ * (a snapshot), that document runs the rules over it, and the content script
+ * draws the result. The detector sees none of that, only its messages.
  */
 
 // Per-tab state: { tabId: { findings, overlaysVisible, injected } }
 const tabState = new Map();
-
-// Active DevTools panel connections: { tabId: Set<port> }
-const panelPorts = new Map();
 
 const OFFSCREEN_URL = 'offscreen/offscreen.html';
 
@@ -65,11 +62,33 @@ function cancelTabScans(tabId) {
   return chrome.runtime.sendMessage({ target: 'impeccable-offscreen', action: 'scan-cancel-tab', tabId }).catch(() => {});
 }
 
+let askBadge = null;
+
+function paintAskBadge(tabId) {
+  chrome.action.setBadgeText({ text: askBadge.text, tabId }).catch(() => {});
+  chrome.action.setBadgeBackgroundColor({ color: askBadge.color, tabId }).catch(() => {});
+  if (typeof chrome.action.setBadgeTextColor === 'function') {
+    const pending = chrome.action.setBadgeTextColor({ color: askBadge.textColor, tabId });
+    if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+  }
+}
+
 function updateBadge(tabId) {
   const state = tabState.get(tabId);
+  // A pick's check (REN-3145) scans the page again under the person's eyes: the badge waits for its end.
+  if (state?.quietBadge) {
+    if (askBadge) paintAskBadge(tabId);
+    return;
+  }
+  if (state) state.badgeWritten = true;
+  if (askBadge) {
+    paintAskBadge(tabId);
+    return;
+  }
   // Count total anti-pattern findings (an element may carry several), matching
-  // the popup and DevTools panel rather than the flagged-element count.
-  const count = state?.findings?.reduce((sum, f) => sum + (f.findings?.length || 0), 0) || 0;
+  // the detector's count rather than the flagged-element count.
+  // Without those taken off Slop check's list.
+  const count = (state?.findings?.reduce((sum, f) => sum + (f.findings?.length || 0), 0) || 0) - (state?.removed || 0);
   const text = count > 0 ? String(count) : '';
   chrome.action.setBadgeText({ text, tabId }).catch(() => {});
   // The detector's own tag: kinpaku gold (--ks-kinpaku, oklch(84% 0.19 80.46))
@@ -89,21 +108,34 @@ function updateBadge(tabId) {
   }
 }
 
-function notifyPanels(tabId, message) {
-  const ports = panelPorts.get(tabId);
-  if (ports) {
-    for (const port of ports) {
-      try { port.postMessage(message); } catch { /* port disconnected */ }
+// Lets walks/toolbar.js give a waiting Yes/No question priority over per-tab scan badges and restore them afterward
+// without coupling service-worker.js (which also runs standalone in Firefox) to walks/. Tabs created only by
+// get-state after a worker restart have badgeWritten = false so stale-badge cleanup still inspects them.
+globalThis.impeccableBadges = {
+  setAsk(badge) {
+    askBadge = badge || null;
+    for (const [id, state] of tabState) {
+      if (!state.badgeWritten && !state.quietBadge) continue;
+      if (askBadge) paintAskBadge(id);
+      else if (state.quietBadge) chrome.action.setBadgeText({ text: '', tabId: id }).catch(() => {});
+      else updateBadge(id);
     }
-  }
-}
+  },
+  hasTab(tabId) {
+    const state = tabState.get(tabId);
+    return Boolean(state?.badgeWritten || state?.quietBadge);
+  },
+  hasBadgedTab(tabId) {
+    return Boolean(tabState.get(tabId)?.badgeWritten);
+  },
+};
 
+// The detector's Settings write these (popup/popup.js, the same defaults).
 async function getSettings() {
   return chrome.storage.sync.get({
     disabledRules: [],
     lineLengthMode: 'strict', // 'strict' = 80, 'lax' = 120
     spotlightBlur: true,      // dim/blur the page on hover-highlight
-    autoScan: 'panel',        // 'panel' = scan when Impeccable UI opens, 'devtools' = scan when DevTools opens
   });
 }
 
@@ -172,8 +204,7 @@ async function ensureOffscreenDocument() {
 }
 
 // Inject the content script on-demand. We removed the static content_scripts entry to
-// minimize the always-on footprint; the script is only loaded when the user explicitly
-// engages with the extension (DevTools panel/sidebar opened, popup scan, etc).
+// minimize the always-on footprint; the script is only loaded when the person scans.
 // The three detector pieces (snapshot producer, overlay UI, content script)
 // share the isolated world; each is idempotent.
 async function ensureContentScriptInjected(tabId, scanId) {
@@ -195,20 +226,48 @@ async function ensureContentScriptInjected(tabId, scanId) {
   }
 }
 
-function reportScanFailure(tabId, message, scanId) {
+/** The capture's caps (30,000 elements, 48 MB: browser-bundle/15-snapshot.js), as it words them. */
+const TOO_BIG = /^page has more than \d+ elements$|^snapshot is \d+ bytes \(limit \d+\)$/;
+const TOO_BIG_LINE = 'This page is too big to scan. Try a smaller page.';
+
+function reportScanFailure(tabId, raw, scanId) {
   const state = tabState.get(tabId);
   if (!scanId || state?.scanId !== scanId) return;
-  Object.assign(state, { findings: [], url: '', scanComplete: false, scanning: false, scanError: message });
+  // A page past the caps can't be scanned again as it is: said in words, with no Scan again (REN-2936).
+  const tooBig = TOO_BIG.test(raw);
+  const message = tooBig ? TOO_BIG_LINE : raw;
+  Object.assign(state, { findings: [], url: '', scanComplete: false, scanning: false, scanError: message, scanTooBig: tooBig });
   updateBadge(tabId);
-  chrome.runtime.sendMessage({ action: 'scan-failed', tabId, message }).catch(() => {});
-  notifyPanels(tabId, { action: 'scan-failed', message });
+  chrome.runtime.sendMessage({ action: 'scan-failed', tabId, message, tooBig }).catch(() => {});
 }
 
-async function sendScanToTab(tabId) {
+// The outlines show only while Slop check is open in the side panel (popup/popup.js `outlines`): the windows where it
+// was left, whose scanned pages have theirs put away. A scan still on its way when it is left draws hidden.
+const putAway = new Set();
+async function showOutlines({ windowId, tabId, visible }) {
+  if (visible) putAway.delete(windowId); else putAway.add(windowId);
+  // The tab in front at once: the panel asks for its state next.
+  if (tabState.has(tabId)) getState(tabId).overlaysVisible = visible;
+  for (const { id } of await chrome.tabs.query({ windowId })) {
+    const now = !putAway.has(windowId);
+    if (tabState.has(id)) getState(id).overlaysVisible = now;
+    // Only a page with the content script answers.
+    chrome.tabs.sendMessage(id, { action: 'set-overlays', visible: now }).catch(() => {});
+  }
+}
+
+/**
+ * `byHand`: Scan pressed in the side panel or the popup, which shows the outlines again on the tab. `outlined: false`: a
+ * check that draws its own spotlight, so the scan's outlines stay off the page, after it too. `quiet`: the badge waits.
+ */
+// `unfold`: a pick's check asks the core for every element of each rule (`unfoldRepeats`), never one finding that counts
+// the rest ("(and 3 more)"), so what is inside the pick is known, not guessed (Paul, Loop 01a25907).
+async function sendScanToTab(tabId, { byHand = false, outlined = true, quiet = false, unfold = false } = {}) {
+  const away = new Set(putAway);
   const state = getState(tabId);
   const scanId = crypto.randomUUID();
   const isCurrent = () => tabState.get(tabId) === state && state.scanId === scanId;
-  Object.assign(state, { scanId, findings: [], url: '', scanComplete: false, scanning: true, scanError: null });
+  Object.assign(state, { scanId, findings: [], url: '', scanComplete: false, scanning: true, scanError: null, quietBadge: quiet, removed: 0 });
   updateBadge(tabId);
   chrome.runtime.sendMessage({ action: 'scan-started', tabId }).catch(() => {});
   await cancelTabScans(tabId);
@@ -235,12 +294,338 @@ async function sendScanToTab(tabId) {
   }
   try {
     if (!isCurrent()) return;
-    const config = await buildScanConfig();
+    const config = { ...(await buildScanConfig()), ...(unfold ? { unfoldRepeats: true } : {}) };
     if (!isCurrent()) return;
-    await chrome.tabs.sendMessage(tabId, { action: 'scan', config, scanId });
+    const outlines = outlined ? {} : { outlines: false };
+    if (outlined && (away.size || putAway.size)) {
+      const { windowId } = await chrome.tabs.get(tabId);
+      if (!isCurrent()) return;
+      // Away before the press, not since it.
+      if (byHand && away.has(windowId)) { putAway.delete(windowId); outlines.outlines = true; }
+      else if (putAway.has(windowId)) outlines.outlines = false;
+    }
+    await chrome.tabs.sendMessage(tabId, { action: 'scan', config, scanId, ...outlines });
   } catch (err) {
     reportScanFailure(tabId, `Couldn’t start the scan: ${err?.message || err}`, scanId);
   }
+}
+
+// Whether a message came from this extension's own popup or side panel, never
+// from a tab: Chrome sets `sender.tab` for content scripts.
+const fromExtensionPage = (sender) => sender?.id === chrome.runtime.id && !sender.tab && typeof sender.url === 'string'
+  && [chrome.runtime.getURL('popup/'), chrome.runtime.getURL('walks/panel/')].some((page) => sender.url.startsWith(page));
+
+// An instrument (`align` or `optical`) on one tab: inject and start the core as a scan does, then the tab measures and
+// answers the Measurement. `selector`: inside a pick alone. Leaves the tab's scan alone.
+const INSTRUMENTS = ['align', 'optical'];
+async function measureTab(tabId, instrument = 'align', selector = '') {
+  if (!INSTRUMENTS.includes(instrument)) return { ok: false, why: 'instrument' };
+  const { ok, error } = await ensureContentScriptInjected(tabId, getState(tabId).scanId);
+  if (!ok) return { ok: false, why: `Couldn’t measure this page${error ? `: ${error}` : '.'}` };
+  try {
+    await ensureOffscreenDocument();
+  } catch (err) {
+    return { ok: false, why: `Couldn’t start the rule core: ${err?.message || err}` };
+  }
+  try {
+    const r = await chrome.tabs.sendMessage(tabId, { action: 'measure', instrument, ...(selector ? { selector } : {}) });
+    if (!r || r.error) return { ok: false, why: r?.error || 'The page did not answer.' };
+    return { ok: true, measurement: r.measurement };
+  } catch (err) {
+    return { ok: false, why: err?.message || String(err) };
+  }
+}
+
+// One view of a picture of the tab (`dataUrl`, taken by its caller) drawn by the core: a pixel view from the picture
+// alone, a layout view (guides, boxes, gaps) over a capture the tab parks in the offscreen core under a fresh id.
+const LAYOUT_VIEWS = ['guides', 'boxes', 'gaps'];
+async function viewTab(tabId, kind, dataUrl) {
+  let id = null;
+  let at;
+  if (LAYOUT_VIEWS.includes(kind)) {
+    const { ok, error } = await ensureContentScriptInjected(tabId, getState(tabId).scanId);
+    if (!ok) return { ok: false, why: error || 'inject' };
+    try {
+      await ensureOffscreenDocument();
+      id = crypto.randomUUID();
+      const r = await chrome.tabs.sendMessage(tabId, { action: 'layout', id });
+      if (!r?.ok) return { ok: false, why: r?.error || 'The page did not answer.' };
+      at = r.at;
+    } catch (err) {
+      return { ok: false, why: err?.message || String(err) };
+    }
+  }
+  try {
+    await ensureOffscreenDocument();
+    const r = await chrome.runtime.sendMessage({ target: 'impeccable-offscreen', action: 'view', kind, dataUrl, id });
+    // `at`: where the page's capture was taken, for its caller to hold against its picture.
+    return r?.data ? { ok: true, data: r.data, ...(at ? { at } : {}) } : { ok: false, why: r?.error || 'draw' };
+  } catch (err) {
+    return { ok: false, why: err?.message || String(err) };
+  }
+}
+
+// What the agent's own looks (walks/agent.js, Chrome only: it can't import this classic script) call directly, never
+// through a message any page or panel could send.
+globalThis.impeccableLooks = { align: (tabId) => measureTab(tabId, 'align'), measure: measureTab, view: viewTab, check: (...args) => checkTab(...args),
+  // The tab's newest check, as a number: read just after starting one, it names that check.
+  checkTurn: (tabId) => checkTurns.get(tabId) ?? 0,
+  // Live letting go of the pick's check it started: its answer goes stale, and the page's quiet and marks go.
+  // A newer check (the side panel's) has taken the page over: it is left alone.
+  clearCheck: (tabId, turn) => {
+    if (checkTurns.get(tabId) !== turn) return null;
+    nextCheckTurn(tabId);
+    return alignMarks({ action: 'align-clear', tabId });
+  } };
+
+// The detector's scan of a tab, to its end: its findings, or why it stopped. A scan another one replaced, a failure, or one
+// that runs past DETECTOR_MS (a page far past the capture's caps) is not a result.
+const DETECTOR_MS = 60_000;
+// `quiet`: the badge holds still until the scan ends, then shows the page's count once.
+function scanToEnd(tabId, { quiet = false, unfold = false } = {}) {
+  const run = sendScanToTab(tabId, { quiet, outlined: false, unfold });
+  const { scanId } = getState(tabId);
+  const settled = (answer) => {
+    const state = tabState.get(tabId);
+    if (quiet && state?.scanId === scanId) { state.quietBadge = false; updateBadge(tabId); }
+    return answer;
+  };
+  return run.then(() => new Promise((resolve) => {
+    const started = Date.now();
+    const look = () => {
+      const state = tabState.get(tabId);
+      if (state?.scanId !== scanId) resolve({ ok: false, why: 'replaced' });
+      else if (state.scanError) resolve({ ok: false, why: state.scanError });
+      // `truncated`: the core stopped listing a rule's elements at its guard, so the list isn't whole.
+      else if (state.scanComplete) resolve({ ok: true, findings: state.findings, truncated: state.stats?.truncated === true });
+      else if (Date.now() - started > DETECTOR_MS) resolve({ ok: false, why: 'timeout' });
+      else setTimeout(look, 150);
+    };
+    look();
+  })).then(settled);
+}
+
+// Check (REN-3110): the detector, align and optical on one tab, as one list in page order (content/align-overlay.js puts
+// the rows in order, where their elements can be measured, and keeps them for the spotlight). `selector`: a pick alone
+// (REN-3145): align and optical measure inside it, and the detector's rules count only its elements in it.
+// `{ ok, rows: [{ n, kind, what, fix, where, detail, box }], checked, missed }`: `detail` says why in the finding's own
+// words; `box` is where it is in document coordinates (null when it has no place); `missed` names what couldn't run,
+// never hidden. A pick's check keeps the page quiet from the start (no outline flashes, the badge holds still), and a
+// pick no longer on the page answers `gone`.
+// A tab's newest check: a newer check, or a clear of its marks (leaving Check), makes an older one's answer stale, so it
+// never puts its rows on the page.
+const checkTurns = new Map();
+const nextCheckTurn = (tabId) => { const turn = (checkTurns.get(tabId) ?? 0) + 1; checkTurns.set(tabId, turn); return turn; };
+// `design: false`: alignment and optical alone, without the detector (Align check), with alignment's marks on the page;
+// each row then has `miss: { card, name, say }`, what its card says.
+async function checkTab(tabId, { selector = '', design = true } = {}) {
+  const turn = nextCheckTurn(tabId);
+  // One deadline for the whole check: a scan that ran past it leaves the core busy, and align and optical would wait
+  // behind it, so what is left of the deadline bounds them too.
+  const started = Date.now();
+  const bounded = (work) => {
+    let timer;
+    const late = new Promise((resolve) => { timer = setTimeout(() => resolve({ ok: false, why: 'timeout' }), Math.max(0, started + DETECTOR_MS - Date.now())); });
+    return Promise.race([work, late]).finally(() => clearTimeout(timer));
+  };
+  // A pick's check that ends without rows takes its quiet off the page again, unless a newer check owns the page.
+  const fail = async (answer) => {
+    if (selector && checkTurns.get(tabId) === turn) await inLane(tabId, () => chrome.tabs.sendMessage(tabId, { action: 'align-clear' }).catch(() => null));
+    return answer;
+  };
+  if (selector) {
+    await inLane(tabId, async () => {
+      if (checkTurns.get(tabId) !== turn) return null;
+      await chrome.scripting.executeScript({ target: { tabId }, files: ['content/align-overlay.js'] });
+      return chrome.tabs.sendMessage(tabId, { action: 'check-quiet' });
+    });
+  }
+  const scan = design ? await scanToEnd(tabId, { quiet: !!selector, unfold: !!selector }) : { ok: false };
+  const align = await bounded(measureTab(tabId, 'align', selector));
+  const optical = await bounded(measureTab(tabId, 'optical', selector));
+  // A pick's design check is whole only on a whole list: one the core cut short is said as not checked, never as fine.
+  const ran = { ...(design && { design: scan.ok && !(selector && scan.truncated) }), alignment: align.ok, optical: optical.ok };
+  const checked = Object.keys(ran).filter((kind) => ran[kind]);
+  const missed = Object.keys(ran).filter((kind) => !ran[kind]);
+  if (!checked.length) return fail({ ok: false, why: scan.why || align.why || optical.why || 'page', checked, missed });
+  const found = { detector: ran.design ? scan.findings : [], align: align.measurement?.findings ?? [], optical: optical.measurement?.findings ?? [] };
+  if (checkTurns.get(tabId) !== turn) return { ok: false, why: 'replaced', checked, missed };
+  const shown = await inLane(tabId, async () => {
+    if (checkTurns.get(tabId) !== turn) return null;
+    await chrome.scripting.executeScript({ target: { tabId }, files: design ? ['content/align-overlay.js'] : ['content/select.js', 'content/align-marks.js', 'content/align-overlay.js'] });
+    return chrome.tabs.sendMessage(tabId, { action: 'check-show', found, ...(selector ? { scope: selector } : {}), ...(design ? {} : { marked: true }) });
+  });
+  if (checkTurns.get(tabId) !== turn) return { ok: false, why: 'replaced', checked, missed };
+  if (shown?.gone) return fail({ ok: false, why: 'gone', checked: [], missed: Object.keys(ran) });
+  if (!Array.isArray(shown?.rows)) return fail({ ok: false, why: 'page', checked, missed });
+  return { ok: true, rows: shown.rows.map(({ n, kind, what, fix, where, detail, box, miss }) => ({ n, kind, what, fix, where, detail, box: box ?? null, ...(miss ? { miss } : {}) })), checked, missed };
+}
+
+// The Alignment lens's marks on a tab (REN-2750, content/align-overlay.js), asked for by the popup or side panel alone.
+// One lane per tab: a tab's show, focus, blur and clear run in the order asked, so a clear never overtakes a show
+// still injecting (which would bring the marks back after the lens was left).
+// The Views lens's steps share the lane.
+const lenses = new Map();
+function inLane(tabId, work, most = 3000) {
+  // A step holds the lane 3 s at most (a hidden tab, a page that stopped answering), so a clear always gets through.
+  const step = () => Promise.race([work(), new Promise((r) => { setTimeout(r, most); })]);
+  const next = (lenses.get(tabId) ?? Promise.resolve()).then(step).catch(() => null);
+  lenses.set(tabId, next);
+  void next.finally(() => { if (lenses.get(tabId) === next) lenses.delete(tabId); });
+  return next;
+}
+const alignMarks = (msg) => inLane(msg.tabId, () => alignStep(msg));
+/** The tab, if it is still the one showing in its window: a capture of anything else is never taken or passed on. */
+const stillShowing = (tabId) => chrome.tabs.get(tabId).then((tab) => (tab.active ? tab : null), () => null);
+async function alignStep(msg) {
+  const { tabId, action } = msg;
+  if (action === 'align-show') await chrome.scripting.executeScript({ target: { tabId }, files: ['content/align-overlay.js'] });
+  if (action !== 'align-focus') return chrome.tabs.sendMessage(tabId, action === 'align-show' ? { action, measurement: msg.measurement } : action === 'align-marks' ? { action, without: msg.without } : { action });
+  // The miss in view, then a capture of the tab as it is (its marks on, the dim not yet) for the loupe. Chrome takes
+  // two captures a second: past that, the dim alone. `turn` lets the tab drop a focus a blur has overtaken.
+  // `as`: Align check's, pointed at (`peek`) or selected (`held`); a row lit already stays as it is (`done`).
+  const as = msg.as ? { as: msg.as } : {};
+  const at = await chrome.tabs.sendMessage(tabId, { action: 'align-prepare', index: msg.index, ...as });
+  if (!at || at.done) return null;
+  const tab = await stillShowing(tabId);
+  const shot = tab ? await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' }).catch(() => null) : null;
+  const dataUrl = shot && (await stillShowing(tabId)) ? shot : null;
+  const { turn, ...view } = at;
+  return chrome.tabs.sendMessage(tabId, { action, index: msg.index, turn, ...as, capture: dataUrl ? { dataUrl, ...view } : null });
+}
+
+// The Views lens (REN-2750): the three pixel views of what the tab shows, drawn by the core in the offscreen document
+// from a capture taken with the detector's outlines stepped aside; then one view at a time over the page on a hover.
+async function viewsOf(tabId) {
+  if (!(await stillShowing(tabId))) return { ok: false, why: 'hidden' };
+  try {
+    await chrome.scripting.executeScript({ target: { tabId }, files: ['content/views-overlay.js'] });
+    const size = await chrome.tabs.sendMessage(tabId, { action: 'views-prepare' });
+    const tab = size && (await stillShowing(tabId));
+    const dataUrl = tab ? await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' }).catch(() => null) : null;
+    await chrome.tabs.sendMessage(tabId, { action: 'views-ready' }).catch(() => undefined);
+    if (!dataUrl || !(await stillShowing(tabId))) return { ok: false, why: 'capture' };
+    await ensureOffscreenDocument();
+    const drawn = await chrome.runtime.sendMessage({ target: 'impeccable-offscreen', action: 'views', dataUrl, width: size.width, height: size.height });
+    // `shot`: the capture they are of, which the page shows only while it is still where it was then.
+    return drawn?.views ? { ok: true, views: drawn.views, shot: size.shot } : { ok: false, why: 'draw' };
+  } catch {
+    await chrome.tabs.sendMessage(tabId, { action: 'views-ready' }).catch(() => undefined);
+    return { ok: false, why: 'page' };
+  }
+}
+function viewsStep(msg) {
+  const { tabId, action } = msg;
+  return chrome.tabs.sendMessage(tabId, action === 'views-show' ? { action, dataUrl: msg.dataUrl, shot: msg.shot } : { action });
+}
+
+// Heat map (content/heat-overlay.js): `heat-open` puts its scripts in the tab, the side panel holds it there over its own
+// port, and each `heat` works out what is on screen now: the page alone captured, then its scores given to the page, which
+// draws them only if it is still where it was (`moved` when it isn't: the page says when it rests). `capture`: Chrome takes
+// two a second, and the panel asks again.
+const HEAT_FILES = ['content/views-overlay.js', 'content/select.js', 'content/heat-overlay.js'];
+/** The one place the scores come from: the core's, in the offscreen document. `{ cell, cols, rows, scores }`, or null. */
+async function heatScores(dataUrl, { width, height }) {
+  await ensureOffscreenDocument();
+  const grid = await chrome.runtime.sendMessage({ target: 'impeccable-offscreen', action: 'scores', dataUrl, width, height });
+  return grid?.scores ? { cell: grid.cell, cols: grid.cols, rows: grid.rows, scores: grid.scores } : null;
+}
+async function heatOf(tabId) {
+  if (!(await stillShowing(tabId))) return { ok: false, why: 'hidden' };
+  try {
+    const size = await chrome.tabs.sendMessage(tabId, { action: 'heat-prepare' });
+    if (!size) return { ok: false, why: 'page' };
+    const tab = await stillShowing(tabId);
+    const dataUrl = tab ? await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' }).catch(() => null) : null;
+    await chrome.tabs.sendMessage(tabId, { action: 'views-ready' }).catch(() => undefined);
+    if (!(await stillShowing(tabId))) return { ok: false, why: 'hidden' };
+    if (!dataUrl) return { ok: false, why: 'capture' };
+    const grid = await heatScores(dataUrl, size);
+    if (!grid) return { ok: false, why: 'draw' };
+    const shown = await chrome.tabs.sendMessage(tabId, { action: 'heat-scores', shot: size.shot, grid });
+    return shown?.ok ? { ok: true } : { ok: false, why: 'moved' };
+  } catch {
+    await chrome.tabs.sendMessage(tabId, { action: 'views-ready' }).catch(() => undefined);
+    return { ok: false, why: 'page' };
+  }
+}
+
+// Focus check (content/focus-overlay.js): puts its script in the tab and answers where Notan splits this page's tones.
+// The side panel then holds the look on the page itself, over its own port.
+async function focusOn(tabId) {
+  if (!(await stillShowing(tabId))) return { ok: false, why: 'hidden' };
+  try {
+    await chrome.scripting.executeScript({ target: { tabId }, files: ['content/select.js', 'content/focus-overlay.js'] });
+    const size = await chrome.tabs.sendMessage(tabId, { action: 'focus-prepare' });
+    const tab = await stillShowing(tabId);
+    const dataUrl = tab ? await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' }).catch(() => null) : null;
+    if (!(await stillShowing(tabId))) return { ok: false, why: 'hidden' };
+    // No picture (Chrome takes two a second): even thirds.
+    return { ok: true, tones: (dataUrl && await tonesOf(dataUrl, size).catch(() => null)) || [85, 170] };
+  } catch {
+    return { ok: false, why: 'page' };
+  }
+}
+/**
+ * The two brightnesses that best split a picture into dark, middle and light: the core's Notan (crates/comp
+ * `views::notan`, Otsu's method over the softened picture), read from every other pixel.
+ */
+async function tonesOf(dataUrl, { width, height }) {
+  const shot = await createImageBitmap(await (await fetch(dataUrl)).blob());
+  const ctx = new OffscreenCanvas(width, height).getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(shot, 0, 0, width, height);
+  shot.close();
+  const { data } = ctx.getImageData(0, 0, width, height);
+  const gray = new Float32Array(width * height);
+  for (let i = 0, p = 0; i < gray.length; i++, p += 4) gray[i] = 0.2126 * data[p] + 0.7152 * data[p + 1] + 0.0722 * data[p + 2];
+  const counts = new Float64Array(256);
+  let total = 0;
+  for (let y = 1; y < height - 1; y += 2) {
+    for (let x = 1; x < width - 1; x += 2) {
+      let sum = 0;
+      for (let at = (y - 1) * width + x; at <= (y + 1) * width + x; at += width) sum += gray[at - 1] + gray[at] + gray[at + 1];
+      counts[Math.round(sum / 9)] += 1;
+      total += 1;
+    }
+  }
+  // Up to each brightness: the share of the picture, and its sum.
+  const share = [];
+  const sums = [];
+  counts.forEach((n, v) => { share.push((share[v - 1] ?? 0) + n / total); sums.push((sums[v - 1] ?? 0) + v * n / total); });
+  const mean = sums[255];
+  let best = null;
+  let most = -1;
+  for (let a = 1; a < 254; a++) {
+    if (share[a] < 1e-4) continue;
+    const dark = sums[a] / share[a];
+    for (let b = a + 1; b < 255; b++) {
+      const middles = share[b] - share[a];
+      const lights = 1 - share[b];
+      if (middles < 1e-4 || lights < 1e-4) continue;
+      const middle = (sums[b] - sums[a]) / middles;
+      const light = (mean - sums[b]) / lights;
+      if (middle - dark < 6 || light - middle < 6) continue;
+      const apart = share[a] * (dark - mean) ** 2 + middles * (middle - mean) ** 2 + lights * (light - mean) ** 2;
+      if (apart > most) { most = apart; best = [a + 0.5, b + 0.5]; }
+    }
+  }
+  return best;
+}
+
+// Chrome MV3 keeps sender.url at the document's initial URL across SPA history.pushState/replaceState navigations,
+// whereas sender.tab.url tracks the live address bar. Prefer a same-origin URL captured with the snapshot (so an SPA
+// navigation mid-scan never relabels the old page's findings), falling back to sender.tab?.url, then sender.url.
+function scanUrlFor(msgUrl, sender) {
+  const trusted = sender.tab?.url || sender.url || '';
+  if (typeof msgUrl !== 'string' || !msgUrl || !trusted) return trusted;
+  try {
+    const reported = new URL(msgUrl);
+    const actual = new URL(trusted);
+    if ((reported.protocol === 'http:' || reported.protocol === 'https:') && reported.origin === actual.origin) {
+      return reported.href;
+    }
+  } catch { /* fall back to browser-supplied URL */ }
+  return trusted;
 }
 
 // Handle messages from content scripts and popup
@@ -249,20 +634,47 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   // is addressed to the offscreen document; it answers, this worker stays out.
   if (msg && msg.target === 'impeccable-offscreen') return false;
 
+  if (['align-show', 'align-marks', 'align-focus', 'align-blur', 'align-clear'].includes(msg?.action)) {
+    if (!fromExtensionPage(sender) || !Number.isInteger(msg.tabId)) { sendResponse({ ok: false, why: 'origin' }); return false; }
+    if (msg.action === 'align-clear') nextCheckTurn(msg.tabId);
+    alignMarks(msg).then(() => sendResponse({ ok: true }), () => sendResponse({ ok: false }));
+    return true;
+  }
+
+  if (msg?.action === 'views' || ['views-show', 'views-hide', 'views-clear'].includes(msg?.action)) {
+    if (!fromExtensionPage(sender) || !Number.isInteger(msg.tabId)) { sendResponse({ ok: false, why: 'origin' }); return false; }
+    // Drawing the views takes longer than a mark: its lane step may hold 15 s.
+    const work = msg.action === 'views' ? inLane(msg.tabId, () => viewsOf(msg.tabId), 15000) : inLane(msg.tabId, () => viewsStep(msg));
+    work.then((answer) => sendResponse(msg.action === 'views' ? (answer ?? { ok: false, why: 'slow' }) : { ok: true }), () => sendResponse({ ok: false }));
+    return true;
+  }
+
+  if (msg?.action === 'heat-open' || msg?.action === 'heat') {
+    if (!fromExtensionPage(sender) || !Number.isInteger(msg.tabId)) { sendResponse({ ok: false, why: 'origin' }); return false; }
+    if (msg.action === 'heat-open') chrome.scripting.executeScript({ target: { tabId: msg.tabId }, files: HEAT_FILES }).then(() => sendResponse({ ok: true }), () => sendResponse({ ok: false, why: 'page' }));
+    else inLane(msg.tabId, () => heatOf(msg.tabId), 15000).then((answer) => sendResponse(answer ?? { ok: false, why: 'slow' }));
+    return true;
+  }
+
+  if (msg?.action === 'focus') {
+    if (!fromExtensionPage(sender) || !Number.isInteger(msg.tabId)) { sendResponse({ ok: false, why: 'origin' }); return false; }
+    inLane(msg.tabId, () => focusOn(msg.tabId), 15000).then((answer) => sendResponse(answer ?? { ok: false, why: 'slow' }));
+    return true;
+  }
+
   const tabId = msg.tabId || sender.tab?.id;
 
   if (msg.action === 'findings' && tabId) {
     void acceptScanMessage(tabId, msg.scanId, (state) => {
       state.findings = msg.findings || [];
-      state.url = sender.url || sender.tab?.url || '';
+      state.url = scanUrlFor(msg.url, sender);
       state.scanComplete = msg.scanComplete === true;
       state.scanning = !state.scanComplete;
       state.scanError = null;
       state.injected = true;
       if (msg.stats) state.stats = msg.stats;
       updateBadge(tabId);
-      notifyPanels(tabId, { action: 'findings', findings: state.findings });
-      // Broadcast for popup
+      // Broadcast for the detector
       chrome.runtime.sendMessage({ action: 'findings-updated', tabId, findings: state.findings, url: state.url, scanComplete: state.scanComplete }).catch(() => {});
     }).then(() => sendResponse({ ok: true }));
   }
@@ -273,8 +685,33 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     });
   }
 
+  else if (msg.action === 'check') {
+    if (!fromExtensionPage(sender) || !Number.isInteger(msg.tabId)) sendResponse({ ok: false, why: 'origin' });
+    else checkTab(msg.tabId, { design: msg.design !== false }).then(sendResponse, () => sendResponse({ ok: false, why: 'page' }));
+  }
+
+  else if (msg.action === 'align' || msg.action === 'optical') {
+    if (!fromExtensionPage(sender) || !Number.isInteger(msg.tabId)) sendResponse({ ok: false, why: 'origin' });
+    else measureTab(msg.tabId, msg.action).then(sendResponse);
+  }
+
   else if (msg.action === 'scan' && tabId) {
-    sendScanToTab(tabId);
+    sendScanToTab(tabId, { byHand: fromExtensionPage(sender) });
+    sendResponse({ ok: true });
+  }
+
+  else if (msg.action === 'outlines') {
+    if (fromExtensionPage(sender) && Number.isInteger(msg.windowId)) void showOutlines({ windowId: msg.windowId, tabId: msg.tabId, visible: msg.visible === true }).catch(() => {});
+    sendResponse({ ok: true });
+  }
+
+  // Slop check's cards are open on the tab (popup/popup.js `tellPage`); `without`: the findings taken off its list.
+  else if (msg.action === 'slop-cards') {
+    if (fromExtensionPage(sender) && Number.isInteger(msg.tabId) && Array.isArray(msg.without)) {
+      getState(msg.tabId).removed = msg.without.length;
+      updateBadge(msg.tabId);
+      chrome.tabs.sendMessage(msg.tabId, { action: 'slop-cards', without: msg.without }).catch(() => {});
+    }
     sendResponse({ ok: true });
   }
 
@@ -283,15 +720,27 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     sendResponse({ ok: true });
   }
 
+  // The side panel's and the popup's findings list (shared/findings-list.js): outline an element on hover, bring it
+  // into view on a click.
+  else if ((msg.action === 'highlight' || msg.action === 'reveal') && tabId) {
+    chrome.tabs.sendMessage(tabId, { action: msg.action, selector: msg.selector, ...(msg.as ? { as: msg.as } : {}) }).catch(() => {});
+    sendResponse({ ok: true });
+  }
+
+  else if (msg.action === 'unhighlight' && tabId) {
+    chrome.tabs.sendMessage(tabId, { action: 'unhighlight' }).catch(() => {});
+    sendResponse({ ok: true });
+  }
+
   else if (msg.action === 'page-pointer-active' && tabId) {
-    notifyPanels(tabId, { action: 'page-pointer-active' });
+    // The cursor back on the page takes the findings list's outline off.
+    chrome.runtime.sendMessage({ action: 'page-pointer-active', tabId, ...(msg.pressed ? { pressed: true } : {}) }).catch(() => {});
     sendResponse({ ok: true });
   }
 
   else if (msg.action === 'overlays-toggled' && tabId) {
     const state = getState(tabId);
     state.overlaysVisible = msg.visible;
-    notifyPanels(tabId, { action: 'overlays-toggled', visible: msg.visible });
     chrome.runtime.sendMessage({ action: 'overlays-toggled-broadcast', tabId, visible: msg.visible }).catch(() => {});
     sendResponse({ ok: true });
   }
@@ -302,139 +751,37 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   else if (msg.action === 'detector-error' && tabId) {
     // The content script could not complete a scan (snapshot too large, the
-    // core refused the snapshot, ...). Tell the popup and any open panel.
+    // core refused the snapshot, ...). Tell the detector.
     void acceptScanMessage(tabId, msg.scanId, () => {
       reportScanFailure(tabId, msg.message || 'The detector could not run on this page.', msg.scanId);
     }).then(() => sendResponse({ ok: true }));
   }
 
   else if (msg.action === 'disabled-rules-changed') {
-    // Re-scan all tabs that have been injected
-    for (const [tid, state] of tabState) {
-      if (state.injected) sendScanToTab(tid);
-    }
+    // Re-scan every tab that has been scanned, and the one the detector shows (a restarted worker remembers none).
+    const tabs = new Set([...tabState].filter(([, state]) => state.injected).map(([tid]) => tid));
+    if (tabId) tabs.add(tabId);
+    for (const tid of tabs) sendScanToTab(tid);
     sendResponse({ ok: true });
   }
 
   return true;
 });
 
-// Track which tabs have DevTools open (via the devtools.js lifecycle port)
-const devtoolsTabs = new Set();
-
-async function tearDownTab(tabId) {
-  devtoolsTabs.delete(tabId);
-  const activeState = getState(tabId);
-  activeState.scanId = null;
-  await cancelTabScans(tabId);
-  if (tabState.get(tabId) !== activeState || activeState?.scanId !== null) return;
-  // Send the remove command and await it — this keeps the SW alive long enough
-  // to actually deliver the message (setTimeout doesn't survive SW termination in MV3).
-  try {
-    await chrome.tabs.sendMessage(tabId, { action: 'remove' });
-  } catch { /* tab might be closed or content script gone */ }
-  const state = tabState.get(tabId);
-  if (state !== activeState || state?.scanId !== null) return;
-  if (state) {
-    state.findings = [];
-    state.url = '';
-    state.scanComplete = false;
-    state.scanning = false;
-    state.scanError = null;
-    state.injected = false;
-    state.csInjected = false;
-  }
-  updateBadge(tabId);
-  panelPorts.delete(tabId);
-}
-
-// Handle long-lived connections from DevTools pages and panels
-chrome.runtime.onConnect.addListener((port) => {
-  // Lifecycle port from devtools.js -- tracks DevTools open/close
-  if (port.name.startsWith('impeccable-devtools-')) {
-    const tabId = parseInt(port.name.replace('impeccable-devtools-', ''), 10);
-    devtoolsTabs.add(tabId);
-
-    port.onMessage.addListener((msg) => {
-      if (msg.action === 'scan') sendScanToTab(tabId);
-      // 'ping' is just a keepalive; no action needed
-    });
-
-    port.onDisconnect.addListener(() => {
-      // Tear down immediately — defer with setTimeout doesn't work reliably in MV3
-      // because the SW can be terminated before the timer fires.
-      tearDownTab(tabId);
-    });
-  }
-
-  // Panel port from panel.js -- for forwarding findings/state
-  if (port.name.startsWith('impeccable-panel-')) {
-    const tabId = parseInt(port.name.replace('impeccable-panel-', ''), 10);
-    if (!panelPorts.has(tabId)) panelPorts.set(tabId, new Set());
-    panelPorts.get(tabId).add(port);
-
-    // Send current state to newly connected panel
-    const state = getState(tabId);
-    port.postMessage({ action: 'state', ...state });
-
-    // If no findings yet, the auto-scan from devtools.js may have been lost -- trigger one
-    if (!state.findings.length) {
-      sendScanToTab(tabId);
-    }
-
-    port.onMessage.addListener((msg) => {
-      if (msg.action === 'scan') {
-        sendScanToTab(tabId);
-      } else if (msg.action === 'toggle-overlays') {
-        chrome.tabs.sendMessage(tabId, { action: 'toggle-overlays' }).catch(() => {});
-      } else if (msg.action === 'highlight') {
-        chrome.tabs.sendMessage(tabId, { action: 'highlight', selector: msg.selector }).catch(() => {});
-      } else if (msg.action === 'unhighlight') {
-        chrome.tabs.sendMessage(tabId, { action: 'unhighlight' }).catch(() => {});
-      }
-    });
-
-    port.onDisconnect.addListener(() => {
-      panelPorts.get(tabId)?.delete(port);
-      if (panelPorts.get(tabId)?.size === 0) panelPorts.delete(tabId);
-    });
-  }
-
-  // Sidebar pane port (Elements panel sidebar) -- receives findings updates.
-  // Connecting the sidebar is a strong signal of "user engaged with Impeccable"
-  // so we trigger a scan if no findings exist yet (matches the panel port behavior).
-  if (port.name.startsWith('impeccable-sidebar-')) {
-    const tabId = parseInt(port.name.replace('impeccable-sidebar-', ''), 10);
-    if (!panelPorts.has(tabId)) panelPorts.set(tabId, new Set());
-    panelPorts.get(tabId).add(port);
-
-    const state = getState(tabId);
-    port.postMessage({ action: 'state', ...state });
-    if (!state.findings.length) sendScanToTab(tabId);
-
-    port.onDisconnect.addListener(() => {
-      panelPorts.get(tabId)?.delete(port);
-      if (panelPorts.get(tabId)?.size === 0) panelPorts.delete(tabId);
-    });
-  }
-});
-
 // On navigation, reset content-script state for any tracked tab (page reload destroys
-// the content script regardless of which UI surfaced it). Auto-rescan is gated separately
-// on DevTools being open AND the user having previously engaged.
+// the content script). The detector shows the page unscanned; the person scans again.
 chrome.webNavigation?.onCompleted?.addListener((details) => {
   if (details.frameId !== 0) return;
   void cancelTabScans(details.tabId);
   const state = tabState.get(details.tabId);
   if (!state) return;
 
-  // Capture engagement state BEFORE clearing (used by the auto-rescan branch).
-  const wasActive = state.injected || state.findings.length > 0;
-
-  // Always clear: the content script is gone after reload, full stop. Skipping this when
-  // DevTools wasn't open meant the popup-only flow saw a stale csInjected: true on the
-  // second click and silently no-op'd against a tab that had no listener.
+  // Always clear: the content script is gone after reload, full stop. A stale
+  // csInjected: true would make the next scan no-op against a tab with no listener.
   state.scanId = null;
+  // A pick's check the navigation cut short no longer holds the badge: it shows the new page as unscanned.
+  state.quietBadge = false;
+  state.removed = 0;
   state.findings = [];
   state.url = '';
   state.scanComplete = false;
@@ -442,20 +789,13 @@ chrome.webNavigation?.onCompleted?.addListener((details) => {
   state.scanError = null;
   state.injected = false;
   state.csInjected = false;
+  state.overlaysVisible = true;
   updateBadge(details.tabId);
-  notifyPanels(details.tabId, { action: 'navigated' });
   chrome.runtime.sendMessage({ action: 'navigated', tabId: details.tabId }).catch(() => {});
-
-  // Auto-rescan only when DevTools is the driver — the popup is user-triggered and
-  // shouldn't fire scans the user didn't ask for.
-  if (devtoolsTabs.has(details.tabId) && wasActive) {
-    setTimeout(() => sendScanToTab(details.tabId), 300);
-  }
 });
 
 // Clean up state when tabs close
 chrome.tabs.onRemoved.addListener((tabId) => {
   void cancelTabScans(tabId);
   tabState.delete(tabId);
-  panelPorts.delete(tabId);
 });
