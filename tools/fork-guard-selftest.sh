@@ -151,6 +151,14 @@ remove_text $f 'if OEG_GOOGLE_FONTS_DISABLED' 2
 expect_red "font_fetch.rs: fetch guard removed" "font-fetch reaches Google Fonts"
 restore $f
 
+# the prototype upload gate without its return (R1-26)
+f=crates/cli/src/router.rs
+backup $f
+awk 'skip { skip = 0; next } { print } $0 == "            if impeccable_account::OEG_ACCOUNT_DISABLED {" { skip = 1 }' $f >$f.selftest-new
+cat $f.selftest-new >$f && rm -f $f.selftest-new
+expect_red "router.rs: return None removed from the upload gate" "the prototype upload gate does not return"
+restore $f
+
 # each of the two PATH probe gates (the probe itself and the cached answer, R1-08)
 for n in 1 2; do
   f=crates/cli/src/engine_cleanup.rs

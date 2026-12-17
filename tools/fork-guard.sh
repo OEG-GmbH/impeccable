@@ -80,6 +80,13 @@ if [ "$LIST" = 0 ]; then
     fail "fork patch a is missing: a saved critique or audit is uploaded"
 fi
 before crates/cli/src/router.rs '            if impeccable_account::OEG_ACCOUNT_DISABLED {' 'impeccable_account::prototypes::after_accept_quiet(' a
+# the whole gate: the line right after the if returns, or the upload still runs (R1-26)
+if [ "$LIST" = 0 ]; then
+  awk 'f { exit ($0 == "                return None;") ? 0 : 1 }
+       $0 == "            if impeccable_account::OEG_ACCOUNT_DISABLED {" { f = 1 }
+       END { if (!f) exit 1 }' crates/cli/src/router.rs ||
+    fail "fork patch a is missing: the prototype upload gate does not return"
+fi
 
 # b) telemetry, update check and taste are off for good
 need crates/context/src/telemetry.rs 'pub const OEG_PHONE_HOME_DISABLED: bool = true;' b
