@@ -1366,7 +1366,16 @@ fn stage_codex_hook_launcher(env: &impeccable_context::util::Env) -> Result<Stri
 /// Install or refresh Impeccable's user-level Codex hooks (`PostToolUse` + `Stop`)
 /// into `$CODEX_HOME/hooks.json` (default `~/.codex/hooks.json`), merging with
 /// any existing hooks and leaving Codex's own `/hooks` trust prompt to the user.
+/// OEG fork: `hooks install-codex` is off. It copies the engine to `~/.impeccable/codex-hooks/bin` and writes a hook
+/// wrapper that execs that copy without the digest check against engine-checksums.txt; in the fork an engine starts
+/// only through the skill launcher. `hooks uninstall-codex` still removes an install made before.
+pub(crate) const OEG_CODEX_HOOKS_INSTALL_DISABLED: bool = true;
+pub(crate) const OEG_CODEX_HOOKS_INSTALL_MSG: &str = "impeccable hooks install-codex: im OEG-Fork deaktiviert (der Hook würde eine Kopie der Engine ohne Prüfsummen-Abgleich starten). Eine frühere Installation entfernt `impeccable hooks uninstall-codex`.";
+
 fn install_codex_hooks(cwd: &str, env: &impeccable_context::util::Env) -> Result<String, String> {
+    if OEG_CODEX_HOOKS_INSTALL_DISABLED {
+        return Err(OEG_CODEX_HOOKS_INSTALL_MSG.to_string());
+    }
     let dest = impeccable_context::openai_plugin::codex_hooks_manifest_path(cwd, env)
         .ok_or_else(|| "Could not determine Codex home directory.".to_string())?;
     let launcher = stage_codex_hook_launcher(env)?;
@@ -1449,7 +1458,7 @@ pub fn run(rt: &Runtime, args: &[String], io: &mut impeccable_common::Io) -> i32
     let wants_help = rest.iter().any(|a| a == "-h" || a == "--help");
     let out = match action.as_str() {
         "install-codex" if wants_help => Ok(
-            "Usage: impeccable hooks install-codex\n\nInstall Impeccable's user-level Codex design hooks (PostToolUse + Stop) into $CODEX_HOME/hooks.json (default ~/.codex/hooks.json) and stage the hook binary under ~/.impeccable/codex-hooks/ without duplicating the plugin skill. Existing user hooks are preserved. Undo anytime with `impeccable hooks uninstall-codex`.".to_string()
+            format!("Usage: impeccable hooks install-codex\n\n{OEG_CODEX_HOOKS_INSTALL_MSG}")
         ),
         "uninstall-codex" if wants_help => Ok(
             "Usage: impeccable hooks uninstall-codex\n\nRemove Impeccable's user-level Codex design hooks from $CODEX_HOME/hooks.json (preserving all other user hooks) and delete ~/.impeccable/codex-hooks/.".to_string()
@@ -1503,7 +1512,7 @@ mod tests {
     }
 
     #[test]
-    fn install_and_uninstall_codex_hooks_merge_idempotently_and_preserve_user_hooks() {
+    fn install_codex_is_off_and_uninstall_still_removes_an_old_install() {
         let tmp = std::env::temp_dir().join(format!("imp-codex-hooks-admin-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let codex_home = tmp.join("codex-home");
@@ -1546,28 +1555,25 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&hooks_path).unwrap(), before_help);
         assert!(!imp_home.join("codex-hooks").exists());
 
-        // Decline is remembered, then install clears it.
-        super::decline_codex_offer(&env).unwrap();
-        assert!(impeccable_context::openai_plugin::offer_declined(&env));
+        // Fork: install-codex is off. It writes nothing, says why (no npx) and exits 1.
+        let err = super::install_codex_hooks(&cwd, &env).unwrap_err();
+        assert_eq!(err, super::OEG_CODEX_HOOKS_INSTALL_MSG);
+        assert!(!err.contains("npx"), "{err}");
+        assert_eq!(std::fs::read_to_string(&hooks_path).unwrap(), before_help);
+        assert!(!imp_home.join("codex-hooks").exists());
+        let (mut io, _) = impeccable_common::Io::captured("", std::path::PathBuf::from(&cwd), env.clone());
+        assert_eq!(super::run(&rt, &["install-codex".into()], &mut io), 1);
+        assert!(!imp_home.join("codex-hooks").exists());
 
-        // First install merges with existing hooks and leaves config.toml untouched.
-        let msg1 = super::install_codex_hooks(&cwd, &env).unwrap();
-        assert!(msg1.contains("Installed Impeccable design hooks"), "{msg1}");
-        assert!(msg1.contains("/hooks"), "{msg1}");
-        // Fork (R1-02): the undo hint is the local command, never npx.
-        assert!(msg1.contains("Undo anytime with `impeccable hooks uninstall-codex`"), "{msg1}");
-        assert!(!msg1.contains("npx"), "{msg1}");
-        assert!(!impeccable_context::openai_plugin::offer_declined(&env));
-        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), "# user config untouched\n");
-        let after1 = std::fs::read_to_string(&hooks_path).unwrap();
-        assert!(after1.contains("echo user-hook"), "{after1}");
-        assert!(after1.contains("skills/impeccable/scripts/impeccable"), "{after1}");
-        assert!(after1.contains("\"Stop\""), "{after1}");
-
-        // Second install is idempotent and produces identical hooks.json.
-        let msg2 = super::install_codex_hooks(&cwd, &env).unwrap();
-        assert!(msg2.contains("already installed"), "{msg2}");
-        assert_eq!(std::fs::read_to_string(&hooks_path).unwrap(), after1);
+        // An install made before the fork (upstream's hooks.json entry and staged copy) is still removed.
+        let staged = impeccable_context::openai_plugin::staged_codex_hook_launcher_path(&env).unwrap();
+        std::fs::create_dir_all(std::path::Path::new(&staged).parent().unwrap()).unwrap();
+        std::fs::write(&staged, "#!/bin/sh\n").unwrap();
+        let fresh = impeccable_context::hook_wiring::codex_manifest_for_launcher(&staged);
+        let existing: serde_json::Value = serde_json::from_str(&before_help).unwrap();
+        let merged = super::merge_hook_manifests(&existing, &fresh);
+        std::fs::write(&hooks_path, serde_json::to_string_pretty(&merged).unwrap()).unwrap();
+        assert!(std::fs::read_to_string(&hooks_path).unwrap().contains("skills/impeccable/scripts/impeccable"));
 
         // Single-command uninstall removes Impeccable hooks and staged dir, keeping user hooks.
         let msg3 = super::uninstall_codex_hooks(&cwd, &env).unwrap();
