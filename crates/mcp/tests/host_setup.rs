@@ -1,6 +1,6 @@
 //! Registering the browser relay with Chrome (REN-2053): the launcher and each present browser's host manifest.
 #![cfg(unix)]
-use impeccable_mcp::host_setup::{register, HOST_NAME};
+use impeccable_mcp::host_setup::{launcher_script, register, HOST_NAME, OEG_BROWSER_HOST_MSG};
 use serde_json::Value;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -38,9 +38,26 @@ fn engine(home: &Path, v: &str, stamp: &str) {
     }
 }
 
+// Fork (R1-07): with a verified-looking engine in the cache and Chrome present, register writes no launcher and no
+// manifest and says why; the launcher script itself runs nothing and names no npx.
+#[test]
+fn the_fork_registers_no_browser_host() {
+    let user = temp("fork");
+    let home = user.join(".impeccable");
+    std::fs::create_dir_all(chrome_root(&user)).unwrap();
+    engine(&home, "1.0.0", "ok");
+    assert_eq!(register(&user, &home, None), vec![OEG_BROWSER_HOST_MSG.to_string()]);
+    assert!(!home.join("browser/host").exists());
+    assert!(!chrome_root(&user).join(format!("NativeMessagingHosts/{HOST_NAME}.json")).exists());
+    let script = launcher_script(&home);
+    assert!(!script.contains("exec") && !script.contains("npx") && script.contains("exit 1"), "{script}");
+    let _ = std::fs::remove_dir_all(user);
+}
+
 // Catches a manifest Chrome can't use (wrong path, origin or name), a manifest written where no browser is, another
 // program's host of the same name overwritten, and lines printed when nothing changed.
 #[test]
+#[ignore = "Fork: the browser host is off (R1-07); register writes no launcher and no manifest"]
 fn registers_with_present_browsers_and_leaves_anothers_host_alone() {
     let user = temp("reg");
     let home = user.join(".impeccable");
@@ -84,6 +101,7 @@ fn registers_with_present_browsers_and_leaves_anothers_host_alone() {
 // Catches the launcher running an engine that isn't verified (no stamp, a size that differs, a binary newer than its
 // stamp), picking versions by text instead of number, losing its arguments, and failing without saying why.
 #[test]
+#[ignore = "Fork: the browser host is off (R1-07); register writes no launcher and no manifest"]
 fn the_launcher_runs_the_newest_verified_engine() {
     let user = temp("launch");
     let home = user.join(".impeccable");
@@ -110,6 +128,7 @@ fn the_launcher_runs_the_newest_verified_engine() {
 // Catches a Linux Chrome whose profiles XDG_CONFIG_HOME moved being skipped, or its manifest written where it never reads.
 #[cfg(target_os = "linux")]
 #[test]
+#[ignore = "Fork: the browser host is off (R1-07); register writes no launcher and no manifest"]
 fn follows_xdg_config_home_on_linux() {
     let user = temp("xdg");
     let home = user.join(".impeccable");

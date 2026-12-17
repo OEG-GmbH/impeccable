@@ -16,32 +16,16 @@ use std::path::PathBuf;
 /// The host's name, as Chrome and the extension know it.
 pub const HOST_NAME: &str = "style.impeccable.browser";
 
-/// The launcher script for an Impeccable home folder.
+/// OEG fork: the browser host is off. Upstream's host launcher picks the newest engine under `<IMPECCABLE_HOME>/bin`
+/// by its `.verified` size stamp and mtime and execs it, without the digest check against engine-checksums.txt that
+/// the skill launcher makes; this fork runs no unverified engine (R1-07). `register` writes nothing.
+pub const OEG_BROWSER_HOST_DISABLED: bool = true;
+pub const OEG_BROWSER_HOST_MSG: &str = "Impeccable-Browser-Host: im OEG-Fork deaktiviert (er würde eine Engine ohne Prüfsummen-Abgleich starten); Chrome wird nicht registriert.";
+
+/// The launcher script for an Impeccable home folder. In the fork it starts nothing: it names why and fails.
 pub fn launcher_script(impeccable_home: &Path) -> String {
-    let home = impeccable_home.to_string_lossy().replace('\'', r"'\''");
-    format!(
-        r#"#!/bin/sh
-# Impeccable: runs the newest verified engine under this home's bin folder. Written by impeccable install.
-home='{home}'
-best=''
-for v in $(ls -1 "$home/bin" 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -t. -k1,1n -k2,2n -k3,3n); do
-  f="$home/bin/$v/impeccable"
-  s="$f.verified"
-  [ -f "$f" ] && [ -x "$f" ] && [ -f "$s" ] || continue
-  [ "$f" -nt "$s" ] && continue
-  want=$(awk '{{print $2; exit}}' "$s")
-  size=$(wc -c < "$f" | tr -d ' ')
-  [ -n "$want" ] && [ "$size" = "$want" ] && best="$f"
-done
-if [ -z "$best" ]; then
-  echo "Impeccable: no verified engine in $home/bin. Run npx impeccable install." >&2
-  exit 1
-fi
-IMPECCABLE_HOME="$home"
-export IMPECCABLE_HOME
-exec "$best" "$@"
-"#
-    )
+    let _ = impeccable_home;
+    format!("#!/bin/sh\necho '{OEG_BROWSER_HOST_MSG}' >&2\nexit 1\n")
 }
 
 #[cfg(unix)]
@@ -141,6 +125,12 @@ pub fn verified_engine(impeccable_home: &Path) -> bool {
 pub fn register(user_home: &Path, impeccable_home: &Path, config_home: Option<&Path>) -> Vec<String> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     let mut lines = Vec::new();
+    if OEG_BROWSER_HOST_DISABLED {
+        if has_browser(user_home, config_home) {
+            lines.push(OEG_BROWSER_HOST_MSG.to_string());
+        }
+        return lines;
+    }
     // A launcher with no engine to run would only fail in Chrome: an install that runs a bundled engine and fills no
     // cache registers nothing, and the next install that does fills it registers then.
     if !verified_engine(impeccable_home) {

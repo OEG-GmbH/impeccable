@@ -436,6 +436,7 @@ fn session_with_env(
 // Catches an agent on a desktop with Chrome seeing no browser tools when Chrome is closed or the host
 // isn't registered yet, or getting a generic "stopped answering" instead of the one-line cause and fix.
 #[test]
+#[ignore = "Fork: the browser host is off (R1-07); register writes no host, so the registered case can't be set up"]
 fn desktop_with_chrome_lists_browser_tools_and_explains_why_bridge_is_unreachable() {
     let dir = short_dir("diag");
     let home = dir.join("home");
