@@ -108,8 +108,11 @@ for d in skill/scripts plugin/skills/impeccable/scripts; do
   need "$d/impeccable.cmd" 'is not installed: no binary at' d
   before "$d/impeccable" 'is not installed: no binary at' 'no checksum for engine' d
   before "$d/impeccable.cmd" 'if not exist "%run%" goto no_binary' 'goto no_checksum' d
-  deny "$d/impeccable" 'curl|wget|IMPECCABLE_DOWNLOAD_BASE|command -v impeccable|\.impeccable/bin|\.verified|\$\{IMPECCABLE_BIN' d \
-    'curl -fsSL "$url"' 'wget -q "$url"' 'echo $IMPECCABLE_DOWNLOAD_BASE' 'command -v impeccable' 'p=$HOME/.impeccable/bin' 'touch x.verified' 'echo ${IMPECCABLE_BIN}'
+  deny "$d/impeccable" 'curl|wget|IMPECCABLE_DOWNLOAD_BASE|command -v impeccable|\.impeccable/bin|\.verified|\$\{IMPECCABLE_BIN|npx -y|install-codex' d \
+    'curl -fsSL "$url"' 'wget -q "$url"' 'echo $IMPECCABLE_DOWNLOAD_BASE' 'command -v impeccable' 'p=$HOME/.impeccable/bin' 'touch x.verified' 'echo ${IMPECCABLE_BIN}' \
+    'echo "run npx -y impeccable@1.0.0 hooks"' 'impeccable hooks install-codex'
+  # the OpenAI plugin web sandbox hint answers only where the binary is missing, never instead of a refusal
+  before "$d/impeccable" '    openai_plugin_sandbox_fallback "$@" || :' 'is not installed: no binary at' d
   need "$d/impeccable.cmd" '"%SystemRoot%\System32\certutil.exe" -hashfile' d
   deny "$d/impeccable.cmd" '^[[:space:]]*certutil[[:space:]]' d \
     'certutil -hashfile "%~1" SHA256'
