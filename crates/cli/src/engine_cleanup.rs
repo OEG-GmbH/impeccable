@@ -385,6 +385,11 @@ struct ProbeScan {
     complete: bool,
 }
 
+/// OEG fork: `doctor`, `update` and `loop status` never run an `impeccable` from PATH to ask its version. The probe
+/// execs a binary with no digest check against engine-checksums.txt; this fork runs no unverified engine (R1-08).
+/// Every `find_stale_path_binaries*` answers empty.
+pub(crate) const OEG_PATH_PROBE_DISABLED: bool = true;
+
 enum ProbeResult {
     Version(semver::Version),
     NotImpeccable,
@@ -397,6 +402,9 @@ fn probe_candidates(
     total_budget: Duration,
     per_probe_budget: Duration,
 ) -> ProbeScan {
+    if OEG_PATH_PROBE_DISABLED {
+        return ProbeScan { stale: Vec::new(), complete: true };
+    }
     let min_safe = semver::Version::new(MIN_SAFE_ENGINE.0, MIN_SAFE_ENGINE.1, MIN_SAFE_ENGINE.2);
     let threshold = match parse_plain_semver(current_version) {
         Some(cur) if cur > min_safe => cur,
@@ -499,6 +507,9 @@ pub(crate) fn find_stale_path_binaries_cached_in(
     current_version: &str,
     impeccable_home: Option<&Path>,
 ) -> Vec<StalePathBinary> {
+    if OEG_PATH_PROBE_DISABLED {
+        return Vec::new();
+    }
     let (fp, candidates) = collect_path_candidates(path_env, current_exe, current_version);
     if candidates.is_empty() {
         return Vec::new();
@@ -1104,6 +1115,25 @@ mod tests {
         body.into_bytes()
     }
 
+    // Fork (R1-08): an older `impeccable` on PATH is never run, neither by the fresh nor by the cached scan.
+    #[cfg(unix)]
+    #[test]
+    fn the_fork_never_runs_a_path_binary_to_probe_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = temp_root("fork-no-path-probe");
+        let dir = base.join("old-bin");
+        fs::create_dir_all(&dir).unwrap();
+        let marker = base.join("ran");
+        let bin = dir.join("impeccable");
+        fs::write(&bin, format!("#!/bin/sh\ntouch '{}'\necho 'impeccable-engine 0.1.20'\n", marker.display())).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let path_env = dir.to_string_lossy().into_owned();
+        assert!(find_stale_path_binaries_in(&path_env, None, "0.1.48").is_empty());
+        assert!(find_stale_path_binaries_cached_in(&path_env, None, "0.1.48", Some(&base.join("home"))).is_empty());
+        assert!(!marker.exists(), "the PATH binary was run");
+        let _ = fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn trigger_excludes_agents_running_and_hooks_and_workers() {
         assert!(!should_trigger("agents", &["running".into(), "--json".into()]));
@@ -1297,6 +1327,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "Fork: no engine-probe of PATH binaries (R1-08)"]
     fn finds_stale_path_binaries_safely_and_skips_current_newer_relative_and_hanging() {
         use std::os::unix::fs::{symlink, PermissionsExt};
         let base = temp_root("stale-path");
@@ -1421,6 +1452,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "Fork: no engine-probe of PATH binaries (R1-08)"]
     fn cached_path_probe_skips_reprobing_when_unchanged_and_invalidates_on_change() {
         use std::os::unix::fs::PermissionsExt;
 
