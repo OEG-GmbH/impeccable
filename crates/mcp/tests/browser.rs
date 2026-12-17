@@ -433,6 +433,38 @@ fn session_with_env(
     String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
 }
 
+// Fork: the browser host is off, so a desktop with Chrome and no relay lists no browser tools, and a call
+// anyway is answered with the fork's note, never with an npx step.
+#[test]
+fn the_fork_lists_no_browser_tools_without_a_relay() {
+    let dir = short_dir("forkdiag");
+    let home = dir.join("home");
+    let imp = home.join(".impeccable");
+    let socket = imp.join("browser").join("host.sock");
+    let chrome = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/Google/Chrome")
+    } else {
+        home.join(".config/google-chrome")
+    };
+    std::fs::create_dir_all(&chrome).unwrap();
+    let mut env = std::collections::HashMap::new();
+    env.insert("HOME".into(), home.display().to_string());
+    env.insert("IMPECCABLE_HOME".into(), imp.display().to_string());
+    env.insert("DISPLAY".into(), ":0".into());
+    let list = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
+    let open = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "browser_open", "arguments": { "url": "https://example.com" } } });
+    let out = session_with_env(Some(&socket), &env, &home, &[list, open]);
+    assert!(!names(&out[0]).iter().any(|n| n.starts_with("browser_")), "{:?}", names(&out[0]));
+    assert_eq!(out[1]["result"]["isError"].as_bool(), Some(true));
+    let text = out[1]["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(text, NOT_REGISTERED);
+    assert!(!text.contains("npx"), "{text}");
+    for m in [NOT_REGISTERED, PATH_TOO_LONG, impeccable_mcp::browser::NO_CHROME] {
+        assert!(!m.contains("npx"), "{m}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 // Catches an agent on a desktop with Chrome seeing no browser tools when Chrome is closed or the host
 // isn't registered yet, or getting a generic "stopped answering" instead of the one-line cause and fix.
 #[test]

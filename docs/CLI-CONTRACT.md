@@ -3838,6 +3838,7 @@ its usage and exits 0; otherwise it serves until stdin closes and exits 0.
   value or the authorization URL.
 - **Browser tools** (macOS and Linux; none on Windows yet). While the
   Impeccable extension's relay is up (free or busy), this agent is driving, or
+  (upstream only; in the OEG fork, whose host registration is off, not)
   the session runs on a desktop with a supported Chromium browser installed,
   `tools/list` adds `browser_open`, `browser_act`, `browser_look` and
   `browser_end` (headless/SSH sessions without a relay keep them unlisted). A
@@ -3846,13 +3847,14 @@ its usage and exits 0; otherwise it serves until stdin closes and exits 0.
   line naming the cause and the one fix: another agent driving returns
   `Another agent is using the browser. Try again when it has finished.`; an
   an unregistered Chrome native-messaging host returns
-  ``Chrome isn't registered for Impeccable's browser bridge. Run `npx impeccable install`, then restart Chrome.``
+  ``Impeccable's browser bridge is switched off in this OEG build: it registers no host with Chrome, so the agent can't use the browser.``
+  (the fork's answer, also when no Chromium browser is found)
   (or names the conflicting `style.impeccable.browser.json` path when one already points at another
   `IMPECCABLE_HOME`);
   a registered host with no connected extension returns
   `The Impeccable Chrome extension isn't connected. Open Chrome, check that the Impeccable extension is enabled and signed in, then try again.`;
   an `IMPECCABLE_HOME` path too long for a unix socket returns
-  ``Impeccable's home path is too long for Chrome's local bridge. Set IMPECCABLE_HOME to a shorter folder, run `npx impeccable install`, and restart Chrome.``;
+  `Impeccable's home path is too long for Chrome's local bridge. Set IMPECCABLE_HOME to a shorter folder and restart Chrome.`;
   and an extension that stopped answering mid-call returns
   `The Impeccable extension stopped answering. Open Chrome and try again.`
   The check on `tools/list` is a connect and one probe, within about 100 ms.

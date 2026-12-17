@@ -823,7 +823,10 @@ impl BrowserEnv {
     }
 
     fn should_list(&self) -> bool {
-        cfg!(unix)
+        // OEG fork: with the host registration off, a desktop with Chrome is no reason to list the browser tools;
+        // they are listed only while a relay is really up (`listed`).
+        !host_setup::OEG_BROWSER_HOST_DISABLED
+            && cfg!(unix)
             && self.can_open_browser
             && (host_setup::registered(&self.user_home, &self.impeccable_home, self.config_home.as_deref())
                 || host_setup::has_browser(&self.user_home, self.config_home.as_deref())
@@ -845,7 +848,7 @@ fn browser_unreachable(socket: Option<&std::path::Path>, browser_env: Option<&Br
         }
         if let Some(conflict) = host_setup::conflicting_manifest(&env.user_home, &env.impeccable_home, env.config_home.as_deref()) {
             return format!(
-                "Chrome's Impeccable browser host at {} points at another Impeccable home. Remove it, run `npx impeccable install`, then restart Chrome.",
+                "Chrome's Impeccable browser host at {} points at another Impeccable home. Remove it, then restart Chrome.",
                 conflict.display()
             );
         }

@@ -30,15 +30,17 @@ pub const BUSY: &str = "Another agent is using the browser. Try again when it ha
 /// What the agent reads when the extension went away mid-call.
 pub const GONE: &str = "The Impeccable extension stopped answering. Open Chrome and try again.";
 /// What the agent reads when the native-messaging host isn't registered with Chrome yet.
-pub const NOT_REGISTERED: &str = "Chrome isn't registered for Impeccable's browser bridge. Run `npx impeccable install`, then restart Chrome.";
+/// OEG fork: the host registration is off (host_setup::OEG_BROWSER_HOST_DISABLED), so there is no install step to name.
+pub const NOT_REGISTERED: &str = "Impeccable's browser bridge is switched off in this OEG build: it registers no host with Chrome, so the agent can't use the browser.";
 /// What the agent reads when the host is registered but no extension relay is listening on the socket.
 pub const NOT_CONNECTED: &str = "The Impeccable Chrome extension isn't connected. Open Chrome, check that the Impeccable extension is enabled and signed in, then try again.";
 /// What the agent reads when no supported Chromium browser profile is installed.
-pub const NO_CHROME: &str = "No Chromium browser was found for Impeccable's browser bridge. Install Chrome, run `npx impeccable install`, and restart Chrome.";
+/// OEG fork: the same answer as NOT_REGISTERED, the bridge is off whether Chrome is there or not.
+pub const NO_CHROME: &str = NOT_REGISTERED;
 /// What the agent reads when only a sandboxed Linux Chromium build (Snap/Flatpak) is present.
 pub const SANDBOXED_CHROME: &str = "Chrome runs sandboxed and can't start Impeccable's browser bridge. Use Chrome installed from google.com/chrome.";
 /// What the agent reads when IMPECCABLE_HOME is too long for a unix domain socket path.
-pub const PATH_TOO_LONG: &str = "Impeccable's home path is too long for Chrome's local bridge. Set IMPECCABLE_HOME to a shorter folder, run `npx impeccable install`, and restart Chrome.";
+pub const PATH_TOO_LONG: &str = "Impeccable's home path is too long for Chrome's local bridge. Set IMPECCABLE_HOME to a shorter folder and restart Chrome.";
 /// What the agent reads on Windows, where the unix-socket relay isn't available yet.
 pub const UNSUPPORTED_OS: &str = "Impeccable's browser bridge isn't available on Windows yet.";
 
