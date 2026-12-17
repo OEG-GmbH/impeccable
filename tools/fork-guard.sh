@@ -257,6 +257,21 @@ if [ "$LIST" = 0 ]; then
     fail "fork patch m is missing: a PATH binary is probed"
 fi
 need crates/cli/src/engine_cleanup.rs 'fn the_fork_never_runs_a_path_binary_to_probe_it()' m
+#    `hooks install-codex` is off: it would stage an engine copy that its hook wrapper execs without the
+#    digest check; `hooks uninstall-codex` still removes an earlier install
+need crates/hook/src/admin.rs 'pub(crate) const OEG_CODEX_HOOKS_INSTALL_DISABLED: bool = true;' m
+need crates/hook/src/admin.rs '    if OEG_CODEX_HOOKS_INSTALL_DISABLED {' m
+before crates/hook/src/admin.rs '    if OEG_CODEX_HOOKS_INSTALL_DISABLED {' '    let launcher = stage_codex_hook_launcher(env)?;' m
+need crates/hook/src/admin.rs '"uninstall-codex" => uninstall_codex_hooks(&cwd, &rt.env),' m
+need crates/hook/src/admin.rs 'fn install_codex_is_off_and_uninstall_still_removes_an_old_install()' m
+#    with the host off, the browser tools are listed only while a relay is up, and the bridge's answers
+#    name no npx step
+need crates/mcp/src/lib.rs '        !host_setup::OEG_BROWSER_HOST_DISABLED' m
+deny crates/mcp/src/browser.rs 'npx' m \
+  'pub const X: &str = "Run `npx impeccable install`, then restart Chrome.";'
+deny crates/mcp/src/lib.rs 'npx impeccable install' m \
+  '"points at another Impeccable home. Remove it, run `npx impeccable install`, then restart Chrome.",'
+need crates/mcp/tests/browser.rs 'fn the_fork_lists_no_browser_tools_without_a_relay()' m
 
 # n) the build recipe: tests under an init process and the test block itself (R1-48)
 need tools/build-engine.sh '  docker run --rm --init --network "$net"' n
