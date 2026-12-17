@@ -273,7 +273,7 @@ pub fn serve_limited(
     // it, as it did when calls ran in turn, so it shows whether this agent now drives.
     let mut browsing: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut deferred: Vec<Value> = Vec::new();
-    // Which relay socket was there at the last tools/list (its device, inode and change time, so a relay
+    // Which relay socket was there at the last tools/list (its device, inode and the relay's start stamp, so a relay
     // replacing a crashed one's leftover file counts as new): when that changes (Chrome opened, closed or restarted after the agent
     // listed), the agent is told its tools changed, once. One stat per request, no probe.
     let mut listed_with: Option<Option<(u64, u64, i64, i64)>> = None;

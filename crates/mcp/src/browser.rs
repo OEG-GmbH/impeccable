@@ -122,13 +122,15 @@ pub fn tools() -> Vec<Value> {
     ]
 }
 
-/// Which socket file is at `socket` now (device, inode and change time, since a filesystem may reuse a deleted file's
-/// inode at once), or None when there's none: a new relay's socket differs from a crashed one's leftover even at the
-/// same path.
+/// Which socket file is at `socket` now (device, inode and the start stamp the relay wrote into its modification
+/// time), or None when there's none: a new relay's socket differs from a crashed one's leftover even at the same path.
+/// Device and inode alone don't tell them apart (a filesystem may reuse a deleted file's inode at once), and neither
+/// does the change time (on ext4 or overlay it moves in clock ticks of a few milliseconds, so a relay that replaces
+/// the file within one tick gets the same one); the stamp is the relay's own, to the nanosecond.
 #[cfg(unix)]
 pub fn socket_identity(socket: &Path) -> Option<(u64, u64, i64, i64)> {
     use std::os::unix::fs::MetadataExt;
-    std::fs::symlink_metadata(socket).ok().map(|m| (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()))
+    std::fs::symlink_metadata(socket).ok().map(|m| (m.dev(), m.ino(), m.mtime(), m.mtime_nsec()))
 }
 #[cfg(not(unix))]
 pub fn socket_identity(_: &Path) -> Option<(u64, u64, i64, i64)> {
@@ -202,6 +204,7 @@ mod unix {
         let _ = std::fs::remove_file(socket);
         let listener = UnixListener::bind(socket)?;
         std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
+        stamp_start(socket)?;
         let ext_out = Arc::new(Mutex::new(ext_out));
         let relay = Arc::new(Mutex::new(Relay::default()));
 
@@ -241,6 +244,21 @@ mod unix {
         let _ = std::fs::remove_file(socket);
         drop(lock);
         Ok(())
+    }
+
+    /// Writes this relay's start into the socket's modification time, to the nanosecond, so `socket_identity` tells
+    /// it from a crashed relay's leftover that left the same inode and change time behind.
+    fn stamp_start(socket: &Path) -> io::Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(socket.as_os_str().as_bytes()).map_err(io::Error::other)?;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(io::Error::other)?;
+        let times = [
+            libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_OMIT },
+            libc::timespec { tv_sec: now.as_secs() as _, tv_nsec: now.subsec_nanos() as _ },
+        ];
+        // SAFETY: `path` is a NUL-terminated string and `times` holds the two entries utimensat reads.
+        let rc = unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) };
+        if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
     }
 
     /// One connection. A probe is answered here and claims nothing; the first call claims the browser for this

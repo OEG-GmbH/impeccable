@@ -218,6 +218,14 @@ deny crates/live/src/live_server.rs 'unwrap_or_else\(\|\| "auto"\.to_string\(\)\
   '        .unwrap_or_else(|| "auto".to_string())'
 need crates/live/src/copy_edit_agent.rs 'fn copy_edit_agent_defaults_to_chat_and_never_runs_a_cli()' i
 
+# k) the browser relay stamps its start into the socket's modification time (to the nanosecond), and
+#    the MCP server compares that stamp: a relay replacing a crashed one's leftover counts as new even
+#    when the filesystem reuses the inode and change time (ext4, overlay). Fix of an upstream bug; drop
+#    this block once upstream carries it.
+need crates/mcp/src/browser.rs '        stamp_start(socket)?;' k
+need crates/mcp/src/browser.rs '(m.dev(), m.ino(), m.mtime(), m.mtime_nsec())' k
+need crates/mcp/tests/browser.rs 'fn a_relay_replacing_a_crashed_ones_file_is_news()' k
+
 # t) behaviour tests of the switches exist (they run elsewhere, this only checks they are there)
 need crates/cli/tests/fork_no_network.rs 'fn no_verb_reaches_a_service_even_with_overrides_and_a_sign_in()' t
 # the upstream tests of the switched-off services stay off, no feature turns them back on
