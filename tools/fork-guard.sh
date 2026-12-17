@@ -79,7 +79,7 @@ if [ "$LIST" = 0 ]; then
   [ "$(grep -cF 'saved.filter(|_| !impeccable_account::OEG_ACCOUNT_DISABLED)' crates/cli/src/router.rs)" -ge 2 ] ||
     fail "fork patch a is missing: a saved critique or audit is uploaded"
 fi
-before crates/cli/src/router.rs '// Fork: an accepted variant is never uploaded as a prototype.' 'impeccable_account::prototypes::after_accept_quiet(' a
+before crates/cli/src/router.rs '            if impeccable_account::OEG_ACCOUNT_DISABLED {' 'impeccable_account::prototypes::after_accept_quiet(' a
 
 # b) telemetry, update check and taste are off for good
 need crates/context/src/telemetry.rs 'pub const OEG_PHONE_HOME_DISABLED: bool = true;' b
@@ -113,6 +113,10 @@ for d in skill/scripts plugin/skills/impeccable/scripts; do
     'echo "run npx -y impeccable@1.0.0 hooks"' 'impeccable hooks install-codex'
   # the OpenAI plugin web sandbox hint answers only where the binary is missing, never instead of a refusal
   before "$d/impeccable" '    openai_plugin_sandbox_fallback "$@" || :' 'is not installed: no binary at' d
+  # only the confirmed signal, never any container or a HOME like /root (R1-51)
+  need "$d/impeccable" '  openai_plugin_confirmed_web || return 1' d
+  deny "$d/impeccable" 'openai_plugin_is_web_sandbox|KUBERNETES_SERVICE_HOST|CODESPACES|/\.dockerenv' d \
+    'openai_plugin_is_web_sandbox || return 1' '[ -n "${KUBERNETES_SERVICE_HOST:-}" ]' '[ -n "${CODESPACES:-}" ]' '[ -e "/.dockerenv" ]'
   need "$d/impeccable.cmd" '"%SystemRoot%\System32\certutil.exe" -hashfile' d
   deny "$d/impeccable.cmd" '^[[:space:]]*certutil[[:space:]]' d \
     'certutil -hashfile "%~1" SHA256'
@@ -226,8 +230,38 @@ need crates/live/src/copy_edit_agent.rs 'fn copy_edit_agent_defaults_to_chat_and
 #    when the filesystem reuses the inode and change time (ext4, overlay). Fix of an upstream bug; drop
 #    this block once upstream carries it.
 need crates/mcp/src/browser.rs '        stamp_start(socket)?;' k
+need crates/mcp/src/browser.rs 'libc::timespec { tv_sec: now.as_secs() as _, tv_nsec: now.subsec_nanos() as _ },' k
+need crates/mcp/src/browser.rs 'libc::utimensat(libc::AT_FDCWD, path.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW)' k
 need crates/mcp/src/browser.rs '(m.dev(), m.ino(), m.mtime(), m.mtime_nsec())' k
 need crates/mcp/tests/browser.rs 'fn a_relay_replacing_a_crashed_ones_file_is_news()' k
+
+# l) no npm code from the network in agent text: the engine never tells the agent to run `npx -y`
+#    (upstream's Codex hooks install offer and its undo hint, R1-02)
+deny crates/context/src/context_cli.rs 'npx -y' l \
+  '"ask to run `npx -y impeccable@1.0.0 hooks install-codex`"'
+deny crates/hook/src/admin.rs 'npx -y' l \
+  '"Undo anytime with `npx -y impeccable hooks uninstall-codex`."'
+need crates/context/src/context_cli.rs 'fn openai_plugin_context_offers_no_hooks_install_and_degrades_cleanly_on_web()' l
+
+# m) no engine runs without the digest check: the Chrome browser host is off (it would exec a cached
+#    engine by its size stamp, R1-07) and doctor/update probe no impeccable on PATH (R1-08)
+need crates/mcp/src/host_setup.rs 'pub const OEG_BROWSER_HOST_DISABLED: bool = true;' m
+need crates/mcp/src/host_setup.rs '    if OEG_BROWSER_HOST_DISABLED {' m
+before crates/mcp/src/host_setup.rs '    if OEG_BROWSER_HOST_DISABLED {' '    if !verified_engine(impeccable_home) {' m
+deny crates/mcp/src/host_setup.rs 'exec "\$best"|npx' m \
+  'exec "$best" "$@"' 'echo "Run npx impeccable install."'
+need crates/mcp/tests/host_setup.rs 'fn the_fork_registers_no_browser_host()' m
+need crates/cli/src/engine_cleanup.rs 'pub(crate) const OEG_PATH_PROBE_DISABLED: bool = true;' m
+if [ "$LIST" = 0 ]; then
+  [ "$(grep -cF 'if OEG_PATH_PROBE_DISABLED {' crates/cli/src/engine_cleanup.rs)" -ge 2 ] ||
+    fail "fork patch m is missing: a PATH binary is probed"
+fi
+need crates/cli/src/engine_cleanup.rs 'fn the_fork_never_runs_a_path_binary_to_probe_it()' m
+
+# n) the build recipe: tests under an init process and the test block itself (R1-48)
+need tools/build-engine.sh '  docker run --rm --init --network "$net"' n
+need tools/build-engine.sh 'if [ "${ENGINE_TEST:-}" = 1 ]; then' n
+need tools/build-engine.sh '    cargo test --workspace --frozen --no-fail-fast -- --exact "$@"' n
 
 # t) behaviour tests of the switches exist (they run elsewhere, this only checks they are there)
 need crates/cli/tests/fork_no_network.rs 'fn no_verb_reaches_a_service_even_with_overrides_and_a_sign_in()' t

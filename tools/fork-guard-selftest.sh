@@ -151,6 +151,15 @@ remove_text $f 'if OEG_GOOGLE_FONTS_DISABLED' 2
 expect_red "font_fetch.rs: fetch guard removed" "font-fetch reaches Google Fonts"
 restore $f
 
+# each of the two PATH probe gates (the probe itself and the cached answer, R1-08)
+for n in 1 2; do
+  f=crates/cli/src/engine_cleanup.rs
+  backup $f
+  remove_text $f 'if OEG_PATH_PROBE_DISABLED {' $n
+  expect_red "engine_cleanup.rs: PATH probe gate $n removed" "a PATH binary is probed"
+  restore $f
+done
+
 f=crates/cli/src/router.rs
 backup $f
 remove_text $f 'saved.filter(|_| !impeccable_account::OEG_ACCOUNT_DISABLED)' 2
