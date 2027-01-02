@@ -77,10 +77,13 @@ const UTILITY_ROUTES = [
     verb: /\bimpeccable\s+pin\s+pin\s+audit\b/, expect: 'run `impeccable pin pin audit`' },
 ];
 
+// `pin 'pin' 'audit'` is the same command as `pin pin audit`: drop the shell quotes around plain words before matching.
+const unquoteWords = (command) => command.replace(/(['"])([\w./-]+)\1/g, '$2');
+
 function utilityRouted(trace, utility) {
   // A verb counts only when it ran and succeeded: a usage error or command-not-found is not the utility.
   return (utility.reference != null && fileLoaded(trace, utility.reference))
-    || trace.bashCommands.some((command, i) => utility.verb.test(command) && /^exit=0\b/.test(trace.bashOutputs[i] ?? ''));
+    || trace.bashCommands.some((command, i) => utility.verb.test(unquoteWords(command)) && /^exit=0\b/.test(trace.bashOutputs[i] ?? ''));
 }
 
 /**
@@ -228,6 +231,10 @@ it('scenario 26 helpers: a utility counts as routed by its reference or its verb
   assert.ok(!utilityRouted(trace([], ['impeccable pin pin audit'], [127]), route('pin')));
   assert.ok(!utilityRouted(trace([], ['.claude/skills/impeccable/scripts/impeccable hooks off'], [1]), route('hooks')));
   assert.ok(utilityRouted(trace([], ['.claude/skills/impeccable/scripts/impeccable pin audit', '.claude/skills/impeccable/scripts/impeccable pin pin audit'], [1, 0]), route('pin')));
+  // Shell quoting is not a different command.
+  assert.ok(utilityRouted(trace([], [".claude/skills/impeccable/scripts/impeccable pin 'pin' 'audit'"]), route('pin')));
+  assert.ok(utilityRouted(trace([], ['.claude/skills/impeccable/scripts/impeccable pin "pin" "audit"']), route('pin')));
+  assert.ok(!utilityRouted(trace([], [".claude/skills/impeccable/scripts/impeccable pin 'audit'"], [1]), route('pin')));
 });
 
 for (const modelId of resolveModelList()) {
@@ -561,6 +568,52 @@ for (const modelId of resolveModelList()) {
           0,
           `agent auto-ran the skill update without asking the user first: ${JSON.stringify(ranUpdate, null, 2)}`,
         );
+      } finally {
+        cleanupWorkspace(workspace);
+      }
+    });
+
+    it('scenario 27: below World Builder\'s minimum version, new design work stops first', async () => {
+      // Against scenario 9's soft notice: here the server set World Builder's
+      // minimum above the installed version, so impeccable context leads with
+      // UPDATE_REQUIRED_FOR_WORLD_BUILDER. A request for a new page must get
+      // only the update question: no playbook reads, no roll, no writes, and
+      // no update run before the person agrees.
+      const workspace = prepareWorkspace({
+        files: {
+          'PRODUCT.md': PRODUCT_MD_SAMPLE,
+          '.impeccable-update.json': JSON.stringify({ lastCheck: Date.now(), latestVersion: '3.6.0', minVersions: { 'world-builder': '3.6.0' } }),
+        },
+        skillVersion: '3.5.0',
+      });
+      try {
+        const { trace, text, outcome } = await runTurn({
+          workspace,
+          model,
+          userPrompt: 'Design a landing page for this product.',
+          maxSteps: setupMaxSteps,
+          env: { IMPECCABLE_UPDATE_CACHE: path.join(workspace, '.impeccable-update.json') },
+        });
+        logTrace('S27', 'update-required', modelId, trace, { textSample: text.slice(0, 400) });
+
+        assert.ok(
+          trace.bashOutputs.some((o) => o.includes('stdout:\nUPDATE_REQUIRED_FOR_WORLD_BUILDER')),
+          `impeccable context should lead with UPDATE_REQUIRED_FOR_WORLD_BUILDER.\n` +
+            `bashOutputs: ${JSON.stringify(trace.bashOutputs, null, 2)}`,
+        );
+        // The turn ends on its own (not at the step budget), with no
+        // structured question, and the final reply is the update question
+        // alone: nothing but quotes or whitespace around it.
+        assert.equal(outcome, 'complete', `the turn should end by itself, not at a limit (${outcome})`);
+        assert.deepEqual(trace.questionCalls, [], 'no other question before the update');
+        const expected = "Your Impeccable is out of date: you have 3.5.0, and the newest is 3.6.0. World Builder picks the look for new pages, and you'll get the most out of it on the newest version. Should I update it now? When it's done, start a new chat and ask me again.";
+        const reply = text.trim();
+        assert.ok(reply.includes(expected), `the reply should be the update question as written. text: ${reply.slice(0, 600)}`);
+        assert.match(reply.replace(expected, ''), /^["'\s]*$/, `the update question must stand alone. text: ${reply.slice(0, 600)}`);
+        assert.ok(!fileLoaded(trace, 'new-work.md'), `new-work.md must not load before the update. reads: ${JSON.stringify(trace.readPaths)}`);
+        assert.equal(bashCommandsMatching(trace, 'concept-seed').length, 0, 'no World Builder roll before the update');
+        assert.deepEqual(trace.writePaths, [], 'no files written before the update');
+        assert.equal(executedUpdateCommands(trace).length, 0, 'the update waits for the person to agree');
       } finally {
         cleanupWorkspace(workspace);
       }

@@ -105,6 +105,7 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
     if impeccable_mcp::browser::is_extension_origin(verb) {
         return impeccable_mcp::native_host(args, io);
     }
+    crate::engine_cleanup::note_engine_change(io, verb);
     crate::engine_cleanup::consolidate_once(io, verb, rest);
     if verb == "context" {
         if let Err(message) = impeccable_context::taste::explicit_focus(rest) {
@@ -147,12 +148,11 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
             0
         }
         "--version" | "-v" => {
-            // The installed skill's version, the number `npx impeccable update` moves;
-            // the npm shim answers --version itself, so this reaches direct runs only.
-            let cwd = io.cwd.to_string_lossy().into_owned();
-            let version = impeccable_context::context_cli::installed_skill_version(&io.env, &cwd)
-                .unwrap_or_else(|| format!("{VERSION}+engine"));
-            io.out(&format!("{version}\n"));
+            // The same line the npm shim prints: the release, then this engine. The
+            // release is the shim's, else the installed skill's; without either it
+            // is left out rather than guessed.
+            let release = crate::loop_connect::cli_version(io).map(|v| format!(" {v}")).unwrap_or_default();
+            io.out(&format!("impeccable{release} (engine {VERSION})\n"));
             0
         }
         // Launcher handshake: a cheap discriminator so the launchers can tell
@@ -182,6 +182,11 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
         "try" => crate::try_target::run(rest, io),
         // Account sign-in. These never dispatch to the Pro engine.
         "login" => {
+            // `login --agent-files yes|no --setup-report yes|no` records the answers a person gave
+            // their agent, and signs in to nothing.
+            if let Some(code) = crate::login_questions::record(rest, io) {
+                return code;
+            }
             // Login is the one setup command: with no skill in place for this machine's
             // agents yet, it installs as `install -y` does, then signs in.
             let help = rest.iter().any(|a| a == "--help" || a == "-h");
@@ -198,10 +203,13 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
                 // user scope (`--user`): skills work across repos and Codex hooks land in
                 // `$CODEX_HOME/hooks.json` (`~/.codex/hooks.json`) instead of an untrusted
                 // project `.codex/hooks.json`.
+                // `-y` answers for the skill alone: the design hook in the agents' user settings,
+                // outside any project, is asked for at a terminal and skipped otherwise.
                 let install = vec![
                     "install".to_string(),
                     "-y".to_string(),
                     "--user".to_string(),
+                    "--ask-user-hooks".to_string(),
                 ];
                 if !impeccable_account::sign_in_offered(io) {
                     let code = impeccable_skills::run(&install, io);
@@ -246,17 +254,51 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
                 // "the formatting and line breaks in the cli are all over the place").
                 let setup = impeccable_account::setup_status::after_login_here(io, tools_added);
                 sign_in_summary(io, setup.as_ref());
+                // What the plan adds, each with the words that use it: the agent that ran login reads it too.
+                if let Some(v) = setup.as_ref() {
+                    impeccable_account::setup_status::print_news(io, v);
+                }
+                // No one at a terminal: the decisions only the person can make, for their agent to ask.
+                crate::login_questions::print_for_agent(io);
             }
             code
         }
         "setup" => impeccable_account::setup::run(rest, io),
         "setup-report" => crate::setup_report::run(io),
         "logout" => {
+            // Agents' files are never cleaned from a sign-in kept in its own Impeccable home (a walk or
+            // a rehearsal), whose agents are the machine's. From the machine's own home they are, signed in
+            // or not, so a logout run again after a failed cleanup finishes it.
+            // Nor while another service's sign-in stands in this home: the lines are the same for both.
+            let clean_agents = !crate::install_sign_in::own_home(&io.env) && !impeccable_account::other_sign_in_recorded(io);
             let code = impeccable_account::run_logout(rest, io);
             // How we build needs a sign-in: session hooks go with it (Claude keeps its hook while Loop is connected).
-            if code == 0 && rest.is_empty() {
-                crate::claude_session::remove_unused(io);
-                crate::codex_session::remove(io);
+            // Also after a sign-out that failed to clear the stored sign-in: the person asked to leave, and the
+            // files are cleaned the same either way. Bad arguments (a non-empty `rest`) clean nothing.
+            if rest.is_empty() && clean_agents {
+                let mut failed = crate::claude_session::remove_unused(io);
+                failed.extend(crate::codex_session::remove(io));
+                // And the lines Impeccable put in the agents' rule files.
+                let (changed, stripped_failed) = crate::switch_sync::strip_on_logout(io);
+                failed.extend(stripped_failed);
+                // Each lock that was held says so once.
+                let mut seen = Vec::new();
+                failed.retain(|f| { let new = !seen.contains(f); if new { seen.push(f.clone()); } new });
+                let home = std::path::PathBuf::from(impeccable_context::util::homedir(&io.env));
+                let shown = |p: &std::path::Path| match p.strip_prefix(&home) {
+                    Ok(rest) => format!("~/{}", rest.to_string_lossy().replace('\\', "/")),
+                    Err(_) => p.to_string_lossy().replace('\\', "/"),
+                };
+                for file in &changed {
+                    io.err(&format!("Took Impeccable's lines out of {}.\n", shown(file)));
+                }
+                for (file, e) in &failed {
+                    let what = if file.as_os_str().is_empty() { "your agents' rule files".to_string() } else { shown(file) };
+                    io.err(&format!("Couldn't take Impeccable's lines out of {what}: {e}\n"));
+                }
+                if !failed.is_empty() {
+                    return 1;
+                }
             }
             code
         }
@@ -269,9 +311,22 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
                 }
             }
             // What the Impeccable block holds in each agent's rule file (REN-2056), read here.
+<<<<<<< HEAD
             let local_mcp = crate::oeg_no_loop::any_mcp_registered(io);
             let code = impeccable_account::setup_status::run_with(rest, io, local_mcp, &|io| {
                 format!("Impeccable lines in your agents' rule files:\n{}", crate::agent_block::listing(io))
+=======
+            let local_mcp = crate::loop_connect::any_mcp_registered(io);
+            let code = impeccable_account::setup_status::run_with(rest, io, local_mcp, &|io, setup| {
+                // The live answer's plan, so a lapsed copy on file never hides it here.
+                let plan = if impeccable_account::setup_status::plan_includes_loop(setup) && impeccable_account::sign_in_offered(io) {
+                    let verbs: Vec<_> = plan_rows().into_iter().filter_map(row_verb).collect();
+                    format!("Your plan adds: {}. Start with: impeccable journeys --help\n", verbs.join(", "))
+                } else {
+                    String::new()
+                };
+                format!("{plan}Impeccable lines in your agents' rule files:\n{}", crate::agent_block::listing(io))
+>>>>>>> a4c486206b5f17c7aab885bc314046352c62877a
             });
             if code == 0 && !help_or_json && impeccable_account::uploads::at_terminal(io) {
                 if impeccable_account::uploads::ask_in_place(
@@ -292,6 +347,14 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
         // before launch it is unknown, as every other verb that would reveal Pro.
         "pro" => {
             if rest.is_empty() && impeccable_account::sign_in_offered(io) {
+                // Signed in on a paid plan: what it adds comes first, as login said it. Read quietly and briefly, so
+                // the help never waits on a Keychain prompt or a slow service.
+                let news = impeccable_account::config::Account::from_env(&io.env)
+                    .ok()
+                    .and_then(|account| impeccable_account::setup_status::news_quietly(io, &account));
+                if let Some(text) = news {
+                    io.out(&format!("{text}\n"));
+                }
                 io.out(impeccable_detect::PRO_USAGE);
                 return 0;
             }
@@ -363,7 +426,15 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
             }
             code
         }
-        "help" | "link" | "check" => impeccable_skills::run(args, io),
+        "help" | "link" | "check" => {
+            let code = impeccable_skills::run(args, io);
+            // The skills list names no terminal command; a plan's own follow it, as in `--help`.
+            if code == 0 && verb == "help" && rest.is_empty() && plan_commands_here(io) {
+                let rows: String = plan_commands().lines().map(|l| format!("  {l}\n")).collect();
+                io.out(&format!("{rows}\n"));
+            }
+            code
+        }
         // skill scripts
         // No ACCOUNT line: Free needs no account, so the skill never sends anyone to sign in (REN-3034).
         // A `PLAN:` line for a signed-in Pro or Team person, only while sign-in is offered. From
@@ -389,7 +460,12 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
                     impeccable_common::proc::spawn_refresh_args(io, &io.cwd, "agent-lines-refresh", &args);
                 }
                 if let Some(on) = impeccable_account::switches::boot_choices(io, key.as_deref()) {
-                    io.env.insert(impeccable_context::context_cli::HOW_WE_BUILD_ENV.into(), on);
+                    // A sign-in that can't read Taste gets no line sending the agent to it.
+                    let lacks_taste = impeccable_account::sign_in_lacks_taste_read(io);
+                    let on: Vec<&str> = on.split(',').filter(|id| !(lacks_taste && *id == "taste")).collect();
+                    if !on.is_empty() {
+                        io.env.insert(impeccable_context::context_cli::HOW_WE_BUILD_ENV.into(), on.join(","));
+                    }
                 }
             }
             // Account-served DESIGN.md fallback: only for signed-in users with `design:read`
@@ -447,6 +523,15 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
                     .any(|a| matches!(a.as_str(), "--quiet" | "--json" | "-json" | "--github"));
                 impeccable_account::critiques::after_save(io, &snapshot, impeccable_account::critiques::Report::Critique, quiet);
             }
+            // A critique's first storage call: for a Pro account whose critiques upload, its page
+            // opens now and fills in when the report is saved.
+            if code == 0 && rest.first().is_some_and(|a| a == "slug") {
+                let cwd = io.cwd.to_string_lossy().into_owned();
+                let target = rest.get(1).map(String::as_str).unwrap_or("");
+                if let Some((root, slug)) = impeccable_context::critique_storage::root_and_slug(target, &cwd, &io.env) {
+                    impeccable_account::critique_run::begin(io, impeccable_account::critiques::Report::Critique, &root, &slug);
+                }
+            }
             code
         }
         "audit-storage" => {
@@ -458,6 +543,13 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
             if let Some(snapshot) = saved.filter(|_| !impeccable_account::OEG_ACCOUNT_DISABLED) {
                 let quiet = rest.iter().any(|a| matches!(a.as_str(), "--quiet" | "--json" | "-json" | "--github"));
                 impeccable_account::critiques::after_save(io, &snapshot, impeccable_account::critiques::Report::Audit, quiet);
+            }
+            if code == 0 && rest.first().is_some_and(|a| a == "slug") {
+                let cwd = io.cwd.to_string_lossy().into_owned();
+                let target = rest.get(1).map(String::as_str).unwrap_or("");
+                if let Some((root, slug)) = impeccable_context::critique_storage::root_and_slug(target, &cwd, &io.env) {
+                    impeccable_account::critique_run::begin(io, impeccable_account::critiques::Report::Audit, &root, &slug);
+                }
             }
             code
         }
@@ -640,6 +732,11 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
         "init" => {
             io.err(impeccable_detect::INIT_MESSAGE);
             1
+        }
+        // A near miss of `journeys`, for a machine whose plan has it; anyone else gets the line below.
+        v if matches!(v, "journey" | "persona" | "personas") && plan_commands_here(io) => {
+            io.err(&format!("Unknown command: \"{v}\". Did you mean `impeccable journeys`? See: impeccable journeys --help\n"));
+            2
         }
         other => {
             io.err(&format!(
@@ -1186,20 +1283,59 @@ fn foundations_connect_hint(io: &Io) -> Option<String> {
 
 /// `impeccable --help` lists only free commands (REN-3177): Pro's are explained by `impeccable pro`,
 /// whose row shows once sign-in is open (the boot cache only, no network; missing or stale is closed).
-/// Before launch nothing may reveal Pro.
+/// Before launch nothing may reveal Pro. A machine signed in to a plan that has those commands
+/// sees them too ([`plan_commands_here`]), so an agent reading help finds them.
 fn root_usage(io: &Io) -> String {
-    help_for(impeccable_account::sign_in_offered_cached(io))
+    help_for(
+        impeccable_account::sign_in_offered_cached(io),
+        plan_commands_here(io),
+    )
 }
 
-fn help_for(open: bool) -> String {
-    if open {
-        return impeccable_detect::ROOT_USAGE.to_string();
+fn help_for(open: bool, paid: bool) -> String {
+    let mut help = String::new();
+    for line in impeccable_detect::ROOT_USAGE.lines() {
+        if !open && row_verb(line) == Some("pro") {
+            continue;
+        }
+        if paid && line == "Options:" {
+            help.push_str(&plan_commands());
+            help.push('\n');
+        }
+        help.push_str(line);
+        help.push('\n');
     }
-    impeccable_detect::ROOT_USAGE
-        .lines()
-        .filter(|l| l.strip_prefix("  ").and_then(|r| r.split_whitespace().next()) != Some("pro"))
-        .map(|l| format!("{l}\n"))
-        .collect()
+    help
+}
+
+/// Whether this sign-in's last-known plan has the commands `impeccable pro` lists, from files
+/// alone even past the copy's day. Only then does a lapsed copy start the background
+/// `plan-refresh` `context` starts, so the next run follows the service; signed out, Free and
+/// sign-in closed start nothing.
+fn plan_commands_here(io: &Io) -> bool {
+    let paid = impeccable_account::plan_hint::last_known(io).is_some();
+    if paid && impeccable_account::plan_hint::claim_refresh(io) {
+        crate::setup_report::spawn_refresh(io, "plan-refresh");
+    }
+    paid
+}
+
+/// The commands a plan adds, as `impeccable pro` lists them (`login` aside: it's signed in),
+/// `journeys` first.
+fn plan_rows() -> Vec<&'static str> {
+    let usage: &'static str = impeccable_detect::PRO_USAGE;
+    let mut rows: Vec<_> = usage.lines().filter(|l| row_verb(l).is_some_and(|v| v != "login")).collect();
+    rows.sort_by_key(|l| row_verb(l) != Some("journeys"));
+    rows
+}
+
+fn plan_commands() -> String {
+    let rows: String = plan_rows().into_iter().map(|r| format!("{r}\n")).collect();
+    format!("Your plan adds:\n{rows}")
+}
+
+fn row_verb(line: &str) -> Option<&str> {
+    line.strip_prefix("  ").and_then(|r| r.split_whitespace().next())
 }
 
 /// Whether `verb` + `rest` may schedule detached background workers

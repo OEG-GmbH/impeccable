@@ -332,9 +332,10 @@ impl Session {
             ) {
                 Ok(session) => Ok(session),
                 Err(SessionError::NotSignedIn) if state.backend == Backend::Keychain => {
-                    Err(SessionError::CredentialStore(
-                        "Sign-in stored in macOS Keychain could not be read without prompting (IMPECCABLE_NO_KEYCHAIN_PROMPT is set). Run `npx impeccable login` to sign in again.".into(),
-                    ))
+                    Err(SessionError::CredentialStore(format!(
+                        "Sign-in stored in macOS Keychain could not be read without prompting (IMPECCABLE_NO_KEYCHAIN_PROMPT is set). Run `{}` to sign in again.",
+                        crate::next_step::login_command_here()
+                    )))
                 }
                 Err(e) => Err(e),
             };
@@ -396,9 +397,10 @@ impl Session {
             // once to move this Keychain sign-in, never trigger another
             // interactive Keychain dialog.
             if state.keychain_migration_attempted {
-                return Err(SessionError::KeychainMigrationRefused(
-                    "Couldn't move your Impeccable sign-in out of the macOS Keychain on an earlier run, so Impeccable won't ask again. Run `npx impeccable login` to sign in again.".into(),
-                ));
+                return Err(SessionError::KeychainMigrationRefused(format!(
+                    "Couldn't move your Impeccable sign-in out of the macOS Keychain on an earlier run, so Impeccable won't ask again. Run `{}` to sign in again.",
+                    crate::next_step::login_command_here()
+                )));
             }
             // Persist the durable marker under the lifecycle lock BEFORE
             // emitting the notice or calling interactive Keychain so a deny,
@@ -416,7 +418,8 @@ impl Session {
                 Ok(None) => return Err(SessionError::NotSignedIn),
                 Err(e) => {
                     return Err(SessionError::KeychainMigrationRefused(format!(
-                        "Couldn't move your Impeccable sign-in out of the macOS Keychain ({e}). Run `npx impeccable login` to sign in again."
+                        "Couldn't move your Impeccable sign-in out of the macOS Keychain ({e}). Run `{}` to sign in again.",
+                        crate::next_step::login_command_here()
                     )));
                 }
             };
@@ -994,9 +997,10 @@ impl Session {
             && crate::store::macos_unsigned_release()
             && crate::store::env_credential_store_override() != Some(Backend::Keychain)
         {
-            return Err(SessionError::CredentialStore(
-                "macOS keychain sign-in cannot be refreshed on an unsigned release build; run `npx impeccable login`".into(),
-            ));
+            return Err(SessionError::CredentialStore(format!(
+                "macOS keychain sign-in cannot be refreshed on an unsigned release build; run `{}`",
+                crate::next_step::login_command_here()
+            )));
         }
         let secret = if noninteractive {
             self.store
@@ -1357,10 +1361,35 @@ pub(crate) fn renew_for_upload_env(
     budget: std::time::Duration,
     verb: &str,
 ) -> Option<Session> {
+    renew_for_upload_args(env, account, started, budget, verb, &[])
+}
+
+/// [`renew_for_upload`] that learns a subjectless sign-in's subject: the child renews `login`
+/// even with a live access token, and only `login` (see [`run_upload_refresh`]).
+pub(crate) fn renew_subject_for_upload(
+    io: &impeccable_common::Io,
+    account: &Account,
+    login: u64,
+    started: std::time::Instant,
+    budget: std::time::Duration,
+) -> Option<Session> {
+    let login = login.to_string();
+    renew_for_upload_args(&io.env, account, started, budget, "critiques-refresh", &["--subject-for", &login])
+}
+
+fn renew_for_upload_args(
+    env: &std::collections::HashMap<String, String>,
+    account: &Account,
+    started: std::time::Instant,
+    budget: std::time::Duration,
+    verb: &str,
+    args: &[&str],
+) -> Option<Session> {
     use std::process::{Command, Stdio};
     let mut command = Command::new(std::env::current_exe().ok()?);
     command
         .arg(verb)
+        .args(args)
         .env_clear()
         .envs(env)
         .stdin(Stdio::null())
@@ -1386,11 +1415,17 @@ pub(crate) fn renew_for_upload_env(
     }
 }
 
-/// Hidden renewal-only verb. A busy lifecycle lock skips renewal immediately.
+/// Hidden renewal-only verb. A busy lifecycle lock skips renewal immediately. With
+/// `--subject-for <login>` it renews that subjectless sign-in to learn its subject.
 pub(crate) fn run_upload_refresh(args: &[String], io: &mut impeccable_common::Io) -> i32 {
-    if !args.is_empty() {
-        return 1;
-    }
+    let subject_for = match args {
+        [] => None,
+        [flag, login] if flag == "--subject-for" => match login.parse::<u64>() {
+            Ok(login) => Some(login),
+            Err(_) => return 1,
+        },
+        _ => return 1,
+    };
     let Ok(account) = Account::from_env(&io.env) else {
         return 0;
     };
@@ -1398,6 +1433,36 @@ pub(crate) fn run_upload_refresh(args: &[String], io: &mut impeccable_common::Io
     else {
         return 0;
     };
+    if let Some(login) = subject_for {
+        // A sign-in saved by an older CLI names no account subject, and every upload fails
+        // closed without one. Renew it once, live token or not, so the token response's `sub` is
+        // recorded. Only a renewal that completed and still named no subject is remembered, so a
+        // network failure or a busy lock tries again on the next upload.
+        let subjectless = |s: &State| {
+            !s.subject.as_deref().is_some_and(crate::uploads::is_valid_subject)
+        };
+        if session.state.login != login
+            || !subjectless(&session.state)
+            || crate::uploads::subject_unknown(&account, login)
+        {
+            return 0;
+        }
+        let Ok(lock) = session.store.lock_for(std::time::Duration::ZERO) else {
+            return 0;
+        };
+        // This renewal belongs to the sign-in it was started for. A sign-in made meanwhile, at
+        // any point since the parent read it, is left alone: neither renewed nor marked.
+        if session.store.state().filter(|s| s.signed_in).map(|s| s.login) != Some(login) {
+            return 0;
+        }
+        if session.refresh_holding(&lock).is_ok()
+            && session.state.login == login
+            && subjectless(&session.state)
+        {
+            crate::uploads::mark_subject_unknown(&account, login);
+        }
+        return 0;
+    }
     let _ = session.access_token_within(std::time::Duration::ZERO);
     0
 }
@@ -1911,7 +1976,7 @@ mod migration_tests {
 
     #[test]
     fn interactive_move_fails_fast_on_keychain_error_and_mismatched_generation() {
-        // 1. Keychain read error (denied/locked/missing) fails fast and names `npx impeccable login`.
+        // 1. Keychain read error (denied/locked/missing) fails fast and names the login command.
         let (account, store, _state, secret) = setup_state(Backend::Keychain, false, 2);
         let mut ops = FakeOps::new(Some(secret));
         ops.keychain_read_err = Some("the keychain prompt was declined".into());
@@ -1925,7 +1990,7 @@ mod migration_tests {
         .err()
         .unwrap();
         assert!(
-            matches!(&err, SessionError::KeychainMigrationRefused(msg) if msg.contains("npx impeccable login")),
+            matches!(&err, SessionError::KeychainMigrationRefused(msg) if msg.contains(&crate::next_step::login_command_here())),
             "{err:?}"
         );
         assert_eq!(ops.stderr, vec![MOVE_TO_FILE_NOTICE]);
@@ -2358,7 +2423,7 @@ mod migration_tests {
                 .err()
                 .unwrap();
                 assert!(
-                    matches!(&err, SessionError::KeychainMigrationRefused(msg) if msg.contains("npx impeccable login")),
+                    matches!(&err, SessionError::KeychainMigrationRefused(msg) if msg.contains(&crate::next_step::login_command_here())),
                     "{label} attempt {attempt}: unexpected error {err:?}"
                 );
             }
@@ -2499,7 +2564,7 @@ mod migration_tests {
             &mut ops,
         )
         .unwrap_err();
-        assert!(err.contains("npx impeccable login"), "{err}");
+        assert!(err.contains(&crate::next_step::login_command_here()), "{err}");
         assert_eq!(ops.interactive_reads, 1);
         assert!(store.recorded_state().unwrap().keychain_migration_attempted);
         assert_eq!(

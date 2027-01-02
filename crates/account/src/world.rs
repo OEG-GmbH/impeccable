@@ -362,7 +362,7 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         },
         Err(e) => {
             io.err(&failure(&id, &e, &io.env));
-            return 1;
+            return crate::next_step::exit_for(&e);
         }
     };
     // Checked before anything is written or printed: a seed that cannot name
@@ -537,6 +537,7 @@ pub(crate) fn failure(id: &str, e: &SessionError, env: &std::collections::HashMa
         // The service answered, but not with JSON: the same advice as a seed
         // whose shape this CLI can't read, never "couldn't reach".
         SessionError::Api(ApiError::Network(m)) if m == crate::http::NOT_JSON => UNREADABLE.into(),
+        e if crate::codex::blocked(env, e) => format!("{}\n", crate::codex::BLOCKED),
         e => format!("Couldn't reach your Impeccable account: {e}.\n"),
     }
 }
@@ -897,7 +898,7 @@ mod tests {
             let out = String::from_utf8(cap.stdout.borrow().clone()).unwrap();
             assert_eq!(
                 out,
-                format!("{rel} already exists, so nothing was written. To merge this world into it, run npx impeccable world kinpaku --print and fold its DESIGN.md into yours. If running unattended with no question tool to confirm replacing {rel}, copy the previous file to DESIGN.md.before-world first and disclose it in the final report.\n"),
+                format!("{rel} already exists, so nothing was written. To merge this world into it, run npx impeccable@latest world kinpaku --print and fold its DESIGN.md into yours. If running unattended with no question tool to confirm replacing {rel}, copy the previous file to DESIGN.md.before-world first and disclose it in the final report.\n"),
                 "{rel}"
             );
             assert!(root.join("DESIGN.md").symlink_metadata().is_err(), "{rel}");

@@ -27,7 +27,51 @@ if /I "%PROCESSOR_ARCHITECTURE%"=="ARM64" set "arch=arm64"
 
 set "version="
 if exist "%~dp0VERSION" set /p version=<"%~dp0VERSION"
+<<<<<<< HEAD
 if not defined version goto no_version
+=======
+set "sibling_arch=%arch%"
+:try_sibling
+set "bin=%~dp0bin\windows-%sibling_arch%\impeccable.exe"
+set "probe_version="
+if not exist "%bin%" goto next_sibling
+if defined IMPECCABLE_LAUNCHER_PROBE goto sibling_ok
+if not defined version goto sibling_ok
+call :probe "%bin%"
+if "%probe_version%"=="%version%" goto sibling_ok
+if not defined probe_version set "probe_version=unknown"
+echo impeccable: skipping "%bin%": it reports engine %probe_version% but this skill pins %version%; delete it to stop this warning 1>&2
+goto next_sibling
+:sibling_ok
+set "run=%bin%"
+goto run
+:next_sibling
+rem Windows on ARM runs x64 binaries, and offline bundles ship only that one.
+if not "%sibling_arch%"=="arm64" goto no_sibling
+set "sibling_arch=x64"
+goto try_sibling
+:no_sibling
+
+set "home_bin=%USERPROFILE%\.impeccable\bin\impeccable.exe"
+if not exist "%home_bin%" goto no_home_bin
+if defined IMPECCABLE_LAUNCHER_PROBE goto no_home_bin
+call :probe "%home_bin%"
+if not "%probe_ok%"=="1" goto home_bin_stale
+if not defined version goto home_bin_ok
+if "%probe_version%"=="%version%" goto home_bin_ok
+:home_bin_stale
+if not defined version goto no_home_bin
+if not defined probe_version set "probe_version=unknown"
+echo impeccable: skipping "%home_bin%": it reports engine %probe_version% but this skill pins %version%; delete it to stop this warning 1>&2
+goto no_home_bin
+:home_bin_ok
+set "run=%home_bin%"
+goto run
+:no_home_bin
+
+if not defined IMPECCABLE_HOME set "IMPECCABLE_HOME=%USERPROFILE%\.impeccable"
+set "cached=%IMPECCABLE_HOME%\bin\%version%\impeccable.exe"
+>>>>>>> a4c486206b5f17c7aab885bc314046352c62877a
 set "asset=impeccable-windows-%arch%.exe"
 set "manifest=%~dp0engine-checksums.txt"
 call :read_expected
@@ -42,9 +86,27 @@ if /I "%actual%"=="%expected%" goto run
 if /I "%actual%"=="%expected_x64%" goto run
 echo impeccable: checksum mismatch for "%run%" (sha256 %actual%, "%manifest%" expects %expected%); refusing to run it 1>&2
 exit /b 127
+<<<<<<< HEAD
 :run
 "%run%" %*
 exit /b %errorlevel%
+=======
+
+:verify_refuse
+call :check_download
+if errorlevel 1 exit /b 127
+call :discard_staging
+echo impeccable: cannot verify %url% (certutil could not hash it); refusing the unverified download 1>&2
+exit /b 127
+
+:fetch_url
+rem Only curl's exit code is used here. The answering server chooses what
+rem http.txt holds (a redirect sets the effective URL), so nothing reads it
+rem unless :download_failed has to explain a failure.
+curl.exe -fsSL --retry 2 -w "%%{http_code} %%{url_effective} %%{errormsg}" -o "%part%" "%url%" >"%staging%\http.txt" 2>nul
+set "fetch_result=%errorlevel%"
+exit /b %fetch_result%
+>>>>>>> a4c486206b5f17c7aab885bc314046352c62877a
 
 :read_expected
 rem Sets expected (and, on ARM64, expected_x64: Windows on ARM runs x64
@@ -92,6 +154,85 @@ echo impeccable: the fork downloads nothing. Copy the fork build of %asset% ther
 if not defined expected if not defined expected_x64 echo impeccable: "%manifest%" lists no digest for engine %version% asset %asset% yet; add the fork build's sha256 there as well. 1>&2
 exit /b 3
 
+<<<<<<< HEAD
 :cannot_hash
 echo impeccable: cannot verify "%run%" (certutil could not hash it); refusing to run it 1>&2
+=======
+:staging_write_failed
+call :discard_staging
+
+:cache_write_failed
+echo impeccable: engine %version% is not installed; cannot write to cache directory: "%IMPECCABLE_HOME%\bin\%version%" 1>&2
+goto setup_failed
+
+:curl_missing
+echo impeccable: cannot download engine %version%; curl.exe is unavailable. 1>&2
+goto setup_failed
+
+:download_failed
+rem http.txt is the server's text, and a percent sign pastes a value into the
+rem line before cmd parses it, so a quote or an ampersand in a redirect target
+rem would run as a command. Never expand what is read from it with percent
+rem signs, and never put it in a for set, which cmd splits into strings and
+rem commands. It is stored from for variables with delayed expansion off, then
+rem read back with delayed expansion on. cmd parses neither as commands.
+setlocal DisableDelayedExpansion
+set "http_status="
+set "host_text="
+set "download_host="
+set "curl_error="
+for /f "usebackq tokens=1" %%a in ("%staging%\http.txt") do set "http_status=%%a"
+for /f "usebackq tokens=2,*" %%a in ("%staging%\http.txt") do set "curl_error=%%b"
+rem Token 3 is the authority after scheme://.
+for /f "usebackq tokens=3 delims=/ " %%a in ("%staging%\http.txt") do set "host_text=%%a"
+call :discard_staging
+setlocal EnableDelayedExpansion
+if not "!http_status:~0,1!"=="5" goto download_generic
+if "!http_status:~2,1!"=="" goto download_generic
+rem Drop userinfo, then copy the host one character at a time up to its port.
+rem A bracketed IPv6 host contains colons that are not port separators.
+if not defined host_text goto download_generic
+set "host_text=!host_text:*@=!"
+if not defined host_text goto download_generic
+set "host_end=:"
+if "!host_text:~0,1!"=="[" set "host_end=]"
+set "host_at=0"
+:download_host_char
+set "host_char=!host_text:~%host_at%,1!"
+if not defined host_char goto download_host_done
+if "!host_char!"=="!host_end!" goto download_host_done
+set "download_host=!download_host!!host_char!"
+set /a host_at+=1
+if %host_at% LSS 255 goto download_host_char
+:download_host_done
+if "!host_end!"=="]" set "download_host=!download_host!]"
+if not defined download_host goto download_generic
+if /I "!download_host!"=="github.com" goto download_github
+if /I "!download_host:~-11!"==".github.com" goto download_github
+if /I "!download_host!"=="githubusercontent.com" goto download_github
+if /I "!download_host:~-22!"==".githubusercontent.com" goto download_github
+echo impeccable: could not download engine %version%: !download_host! is failing right now (HTTP !http_status!), a server error on !download_host!'s side. Try again later. 1>&2
+exit /b 127
+:download_github
+echo impeccable: could not download engine %version%: GitHub's downloads are failing right now (HTTP !http_status! from !download_host!). This is an outage on GitHub's side, not a problem with your setup or the CLI, so updating won't help. Check https://www.githubstatus.com and run the same command again once GitHub has recovered. 1>&2
+exit /b 127
+:download_generic
+if defined curl_error set "curl_error=: !curl_error!"
+echo impeccable: could not download engine %version% from !url! (curl exit %fetch_result%!curl_error!); check network access and the release URL. 1>&2
+endlocal
+
+:setup_failed
+if defined openai_plugin_root call :openai_sandbox_fallback %*
+if defined openai_plugin_root if not errorlevel 1 exit /b 0
+echo Engine %version% setup needs network access and write permission to "%IMPECCABLE_HOME%\bin\%version%". 1>&2
+echo Run this launcher ("%~f0") with engine-probe in a terminal that has those permissions, then retry the original command. 1>&2
+echo Alternatively, set IMPECCABLE_HOME to a writable cache location, or IMPECCABLE_BIN to a preinstalled engine binary. 1>&2
+exit /b 127
+
+:fail
+if defined openai_plugin_root call :openai_sandbox_fallback %*
+if defined openai_plugin_root if not errorlevel 1 exit /b 0
+echo impeccable: no engine binary found (looked in %bin%, %cached%, PATH). 1>&2
+echo Download impeccable-windows-%arch%.exe from https://github.com/pbakaus/impeccable/releases (tag engine-v%version%) and save it as %cached%, or set IMPECCABLE_BIN to a preinstalled engine binary. Docs: https://impeccable.style 1>&2
+>>>>>>> a4c486206b5f17c7aab885bc314046352c62877a
 exit /b 127

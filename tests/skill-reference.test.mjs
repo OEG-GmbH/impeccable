@@ -139,10 +139,9 @@ describe('skill reference authoring contracts', () => {
   });
 
   it('uses an exact content fingerprint before inheriting a critique snapshot', () => {
-    const critique = readFileSync(join(ROOT, 'skill/reference/critique.md'), 'utf-8').replace(/\r\n?/g, '\n');
+    // The helper records the fingerprint on its own; only polish's side is text the agent acts on.
     const polish = readFileSync(join(ROOT, 'skill/reference/polish.md'), 'utf-8').replace(/\r\n?/g, '\n');
 
-    assert.match(critique, /records an exact content fingerprint/);
     assert.match(polish, /compares the file's exact current content fingerprint/);
     assert.match(polish, /Unchanged staged, unstaged, or untracked content remains current/);
     assert.match(polish, /any byte change, deletion, or replacement with a non-file closes the backlog/);
@@ -224,7 +223,7 @@ describe('skill reference authoring contracts', () => {
   it('reads project personas from PRODUCT.md, not the retired Design Context section (#985)', () => {
     const critique = readFileSync(join(ROOT, 'skill/reference/critique.md'), 'utf-8');
     assert.doesNotMatch(critique, /Design Context/);
-    assert.match(critique, /PRODUCT\.md has a `## Users` section/);
+    assert.match(critique, /personas from PRODUCT\.md's `## Users`/);
   });
 
   it('scales onboard empty states by type and lists permissive tour libraries (#985)', () => {
@@ -250,6 +249,19 @@ describe('skill reference authoring contracts', () => {
       ]);
 
       assert.deepEqual(scores, sections, filename);
+    }
+  });
+
+  // Catches: a report printing "28 of 40, Good" beside standing blockers, because the rating word
+  // followed the percentage alone.
+  it('caps the rating word at Acceptable while any P0 or P1 stands, never the score', () => {
+    const critique = readFileSync(join(ROOT, 'skill/reference/critique.md'), 'utf-8').replace(/\r\n?/g, '\n');
+    const scoring = critique.split(/^### Scoring the report$/m)[1]?.split(/^#{2,4} /m)[0] ?? '';
+    assert.match(scoring, /P0 or P1 finding caps the word at Acceptable; the score stays\./);
+    for (const filename of ['audit.md', 'audit.native.md']) {
+      const audit = readFileSync(join(ROOT, `skill/reference/${filename}`), 'utf-8').replace(/\r\n?/g, '\n');
+      const bands = audit.split('\n').find((line) => line.startsWith('**Rating bands**')) ?? '';
+      assert.match(bands, /P0 or P1 issue caps the word at Acceptable; the score stays\./, filename);
     }
   });
 });

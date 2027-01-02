@@ -35,7 +35,7 @@ export const SUITES = {
       /^crates\/context\/assets\/component-review\.js$/,
       ...COMMON_INFRA_PATTERNS,
       /^scripts\/(?!build-extension)/,
-      /^skill\/(SKILL\.src\.md|agents\/|reference\/|scripts\/|hermes-plugin\/|pi-extension\/)/,
+      /^skill\/(SKILL\.src\.md|agents\/|reference\/|scripts\/|hermes-plugin\/|pi-extension\/|dsh-plugin\/)/,
       /^ENGINE_VERSION$/,
       /^README(\.npm)?\.md$/,
       /^vscode\//,
@@ -80,6 +80,7 @@ export const SUITES = {
           'tests/rust-test-selection.test.mjs',
           'tests/cli-shim.test.mjs',
           'tests/check-engine-release.test.mjs',
+          'tests/check-pro-rules.test.mjs',
           'tests/check-loop-release.test.mjs',
           'tests/launcher.test.mjs',
           'tests/check-release-environment.test.mjs',
@@ -97,6 +98,7 @@ export const SUITES = {
           'tests/hook-build-windows.test.mjs',
           'tests/hermes-plugin.test.mjs',
           'tests/pi-extension.test.mjs',
+          'tests/dsh-plugin.test.mjs',
           'tests/openai-plugin.test.mjs',
           'tests/cursor-plugin.test.mjs',
           'tests/motion-capture.test.mjs',
@@ -158,7 +160,7 @@ export const SUITES = {
     commands: [
       {
         runner: 'node',
-        files: ['tests/extension-build.test.mjs', 'tests/extension-checks.test.mjs', 'tests/extension-report.test.mjs', 'tests/extension-popup.test.mjs', 'tests/extension-walks.test.mjs', 'tests/extension-account.test.mjs', 'tests/extension-agent.test.mjs', 'tests/extension-agent-pro.test.mjs', 'tests/extension-live.test.mjs', 'tests/extension-loop.test.mjs'],
+        files: ['tests/extension-build.test.mjs', 'tests/extension-checks.test.mjs', 'tests/extension-report.test.mjs', 'tests/extension-popup.test.mjs', 'tests/extension-walks.test.mjs', 'tests/extension-journey-lines.test.mjs', 'tests/extension-account.test.mjs', 'tests/extension-agent.test.mjs', 'tests/extension-agent-pro.test.mjs', 'tests/extension-live.test.mjs', 'tests/extension-loop.test.mjs'],
       },
     ],
   },
