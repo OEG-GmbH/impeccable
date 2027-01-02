@@ -19,6 +19,13 @@ const FETCH_TIMEOUT_MS: u64 = 1200;
 // Claude Code truncates Bash output at 30,000 characters by default; the headroom keeps the trailing directives visible.
 const OUTPUT_BUDGET_CHARS: usize = 24_000;
 
+/// The look-pick reminder under a `NO_PRODUCT_MD` intro that names no seeded
+/// world, unless the same reply prints `TASTE_APPLY`. It pairs with the pick stop
+/// on a direction roll (`seed_text::STOP_PICK`) and reaches the runs that build
+/// without rolling. The wording is the measured one: change it only with a new
+/// side-by-side run.
+const LOOK_PICK: &str = "LOOK PICK: when this request needs a new or replacement look (first page of a project, redesign, rebrand), the user picks it on the decision page (concept-seed, then serve-question --start) before any site file or site image. That page is the next piece of work, not a permission request; code-first or a clear brief is not a pick.";
+
 pub fn hook_manifests_for(provider_id: &str) -> &'static [&'static str] {
     match provider_id {
         "antigravity" => &[".agents/hooks.json"],
@@ -320,6 +327,11 @@ pub fn automatic_hook_mode(ctx: &Ctx, cwd: &str, env: &Env, provider: &Provider)
         let loaded = env_nonempty(env, crate::pi::HOOK_SESSION_ENV);
         return if loaded.is_some() && loaded == env_nonempty(env, "PI_SESSION_ID") { "stop" } else { "none" };
     }
+    // DeepSeek Harness does the same from a bundle the profile loads (#1663).
+    if provider.id == "dsh" {
+        let home = crate::dsh::dsh_home(env, cwd, &crate::util::homedir(env));
+        return if crate::dsh::plugin_enabled(&home) { "stop" } else { "none" };
+    }
     // Gemini's manifest carries only the session and build-completion hooks,
     // no detector pass, so it never counts as automatic coverage.
     if provider.id == "gemini" {
@@ -481,7 +493,7 @@ fn read_polish_align_at(root: &str) -> Option<bool> {
     found
 }
 
-/// Whether `polish` should run `measure align` + `shot --view guides`.
+/// Whether `polish` should run `measure align` + `shot --view guides` (on by default).
 /// `IMPECCABLE_POLISH_ALIGN` in env overrides project/repo/user config;
 /// within a root `config.local.json` overrides `config.json`.
 fn polish_align_enabled(ctx: &Ctx, cwd: &str, env: &Env) -> bool {
@@ -511,7 +523,7 @@ fn polish_align_enabled(ctx: &Ctx, cwd: &str, env: &Env) -> bool {
             }
         }
     }
-    false
+    true
 }
 
 fn append_instruments_directive(parts: &mut Parts, ctx: &Ctx, cwd: &str, env: &Env) {
@@ -1195,6 +1207,8 @@ struct LatestSkill {
     version: String,
     via_beta: bool,
     quiet: Option<String>,
+    /// `minVersions`: the oldest version each gated feature still runs on.
+    min_versions: Option<Map<String, Value>>,
 }
 
 fn fetch_latest_skill_version(env: &Env, channel: crate::channel::Channel) -> Option<LatestSkill> {
@@ -1221,7 +1235,8 @@ fn fetch_latest_skill_version(env: &Env, channel: crate::channel::Channel) -> Op
     let version = crate::channel::version_field(&data, channel)?;
     let via_beta = channel == crate::channel::Channel::Beta && data.get("beta").and_then(|v| v.as_str()) == Some(version.as_str());
     let quiet = data.get("quiet").and_then(|v| v.as_str()).filter(|v| !v.is_empty()).map(str::to_string);
-    Some(LatestSkill { version, via_beta, quiet })
+    let min_versions = data.get("minVersions").and_then(|v| v.as_object()).cloned();
+    Some(LatestSkill { version, via_beta, quiet, min_versions })
 }
 
 /// The beta channel's own update cache, beside the stable one: `update-check.json`
@@ -1327,6 +1342,54 @@ fn build_update_directive(local: &str, latest: &str, cmd: &str) -> String {
     )
 }
 
+/// What the boot says about a newer release: a soft note at the end, or, when the
+/// install is below World Builder's minimum version, a stop at the top that keeps
+/// an old World Builder from picking the look for new work.
+pub enum UpdateDirective {
+    Available(String),
+    Required(String),
+}
+
+/// A feature gated by a minimum version. The server names each feature's
+/// oldest supported version in `/api/version`'s `minVersions` (for example
+/// `{"world-builder": "4.11.0"}`); below it, the feature refuses to run and the
+/// agent asks to update. A feature with no entry is never gated. See
+/// "Feature minimum versions" in CLAUDE.md.
+pub const WORLD_BUILDER: &str = "world-builder";
+
+/// The minimum the server set for `feature`, from the update cache.
+fn feature_min<'a>(cache: &'a Map<String, Value>, feature: &str) -> Option<&'a str> {
+    cache.get("minVersions")?.get(feature)?.as_str().filter(|v| !v.is_empty())
+}
+
+/// The update question and what to do after it, shared by the boot stop and
+/// `concept-seed`'s refusal.
+fn update_stop_steps(local: &str, latest: &str, cmd: &str) -> String {
+    format!(
+        "\"Your Impeccable is out of date: you have {local}, and the newest is {latest}. World Builder picks the look for new pages, and you'll get the most out of it on the newest version. Should I update it now? When it's done, start a new chat and ask me again.\"\n  \
+If they agree, run `{cmd}` with stdin closed (`< /dev/null` in sh, `< NUL` in Windows cmd, a leading `$null |` in PowerShell). If its output says `Linked skills found`, this install is linked to a source checkout and was not updated: say \"Your Impeccable is linked to a source checkout, so I can't update it from here. Update that checkout (for example `git submodule update --remote`), then start a new chat and ask again.\" and stop. Otherwise, if it succeeds, say \"Impeccable is now on {latest}. Start a new chat and ask again so the new version loads.\" and stop. If it fails, say \"I couldn't update Impeccable from here. Run `{cmd}` in your terminal, then start a new chat and ask again.\" and stop.\n  \
+If they decline, say World Builder stays off until they update, and offer to work on their existing pages instead."
+    )
+}
+
+fn build_update_required_directive(local: &str, latest: &str, cmd: &str) -> String {
+    format!(
+        "UPDATE_REQUIRED_FOR_WORLD_BUILDER: Impeccable here is v{local} and the newest is v{latest}, too old for World Builder. Decide this first, before any other step: will this request create or redesign a page, screen, site, surface or visual world (new design work, which uses World Builder)?\n\
+- If yes: stop. Do not ask any other question, read reference files, run concept-seed, or write files. Your whole reply is this message, as written, with nothing before or after it and no mention of these instructions; then end your turn:\n  {}\n\
+- If no (audit, critique, polish, or a fix to existing code): carry on with the task, and end your reply with: \"Your Impeccable is out of date ({local}; the newest is {latest}). Run `{cmd}` when you have a minute, then start a new chat.\"",
+        update_stop_steps(local, latest, cmd)
+    )
+}
+
+/// `concept-seed`'s refusal below World Builder's minimum: the round is new
+/// design work by definition, so there is no decision step.
+fn build_world_builder_refusal(local: &str, latest: &str, cmd: &str) -> String {
+    format!(
+        "UPDATE_REQUIRED_FOR_WORLD_BUILDER: World Builder does not run on Impeccable v{local}; the newest is v{latest}. No roll was made. Do not continue this round, ask any other question, read reference files, or write files. Your whole reply is this message, as written, with nothing before or after it and no mention of these instructions; then end your turn:\n  {}\n",
+        update_stop_steps(local, latest, cmd)
+    )
+}
+
 fn update_check_disabled_by_config(cwd: &str) -> bool {
     let mut value: Option<bool> = None;
     for name in ["config.json", "config.local.json"] {
@@ -1340,6 +1403,7 @@ fn update_check_disabled_by_config(cwd: &str) -> bool {
 }
 
 /// JS: computeUpdateDirective()
+<<<<<<< HEAD
 pub fn compute_update_directive(cwd: &str, env: &Env, provider: &Provider) -> Option<String> {
     // Fork: no update notice at all, also not from an update-check.json
     // an earlier upstream install left behind. Updates come through the
@@ -1347,6 +1411,9 @@ pub fn compute_update_directive(cwd: &str, env: &Env, provider: &Provider) -> Op
     if crate::telemetry::OEG_PHONE_HOME_DISABLED {
         return None;
     }
+=======
+pub fn compute_update_directive(cwd: &str, env: &Env, provider: &Provider) -> Option<UpdateDirective> {
+>>>>>>> a4c486206b5f17c7aab885bc314046352c62877a
     // A telemetry opt-out keeps the update check: opting out costs nothing.
     if env.get("IMPECCABLE_NO_UPDATE_CHECK").map(|v| !v.is_empty()).unwrap_or(false) || crate::telemetry::offline(env) {
         return None;
@@ -1367,7 +1434,7 @@ pub fn compute_update_directive(cwd: &str, env: &Env, provider: &Provider) -> Op
     if last_check == 0.0 || now - last_check > CHECK_INTERVAL_MS {
         let latest = fetch_latest_skill_version(env, channel);
         cache.insert("lastCheck".into(), Value::from(now as i64));
-        if let Some(LatestSkill { version: l, via_beta, quiet }) = latest {
+        if let Some(LatestSkill { version: l, via_beta, quiet, min_versions }) = latest {
             if !l.is_empty() {
                 cache.insert("latestVersion".into(), Value::String(l));
                 if beta {
@@ -1378,6 +1445,11 @@ pub fn compute_update_directive(cwd: &str, env: &Env, provider: &Provider) -> Op
                     Some(q) => cache.insert("quietVersion".into(), Value::String(q)),
                     None => cache.remove("quietVersion"),
                 };
+                // Each feature's minimum, set on the server; also replaced by every answer.
+                match min_versions {
+                    Some(m) => cache.insert("minVersions".into(), Value::Object(m)),
+                    None => cache.remove("minVersions"),
+                };
             }
         }
         write_update_cache(&cache_path, &cache);
@@ -1386,10 +1458,18 @@ pub fn compute_update_directive(cwd: &str, env: &Env, provider: &Provider) -> Op
     if latest.is_empty() || compare_semver(&latest, &local) <= 0 {
         return None;
     }
+    // Below World Builder's minimum: the stop repeats every session until the
+    // update lands, so it sets no notified mark, skips the weekly quiet period,
+    // and outranks a quiet promotion.
+    let below_min = feature_min(&cache, WORLD_BUILDER).is_some_and(|min| compare_semver(&local, min) < 0);
     // A quiet promotion: no notice for exactly that version, and no notified mark,
     // so a later notifying promote of the same or a newer version still announces.
-    if cache.get("quietVersion").and_then(|v| v.as_str()) == Some(latest.as_str()) {
+    if !below_min && cache.get("quietVersion").and_then(|v| v.as_str()) == Some(latest.as_str()) {
         return None;
+    }
+    let cmd = update_command(cwd, env, provider, &cache, beta);
+    if below_min {
+        return Some(UpdateDirective::Required(build_update_required_directive(&local, &latest, &cmd)));
     }
     let notified = cache.get("notifiedVersion").and_then(|v| v.as_str()).map(|s| s.to_string());
     let notified_at = cache.get("notifiedAt").and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -1399,13 +1479,38 @@ pub fn compute_update_directive(cwd: &str, env: &Env, provider: &Provider) -> Op
     cache.insert("notifiedVersion".into(), Value::String(latest.clone()));
     cache.insert("notifiedAt".into(), Value::from(now as i64));
     write_update_cache(&cache_path, &cache);
+    Some(UpdateDirective::Available(build_update_directive(&local, &latest, &cmd)))
+}
+
+fn update_command(cwd: &str, env: &Env, provider: &Provider, cache: &Map<String, Value>, beta: bool) -> String {
     let via_beta = beta && cache.get("viaBeta").and_then(|v| v.as_bool()) == Some(true);
     let base = if via_beta { "npx impeccable@beta update" } else { "npx impeccable update" };
-    let cmd = match skill_install_scope(cwd, env, provider) {
+    match skill_install_scope(cwd, env, provider) {
         Some(scope) => format!("{base} {scope} --yes"),
         None => format!("{base} --yes"),
-    };
-    Some(build_update_directive(&local, &latest, &cmd))
+    }
+}
+
+/// `concept-seed`'s own gate, for an agent that skimmed past the boot's stop:
+/// the refusal text when this install is below World Builder's minimum. It reads
+/// the update cache the boot already refreshed and never makes a request, and it
+/// honours every switch that turns the update check off.
+pub fn world_builder_refusal(env: &Env, cwd: &str) -> Option<String> {
+    if env.get("IMPECCABLE_NO_UPDATE_CHECK").is_some_and(|v| !v.is_empty()) || crate::telemetry::offline(env) || update_check_disabled_by_config(cwd) {
+        return None;
+    }
+    let provider = crate::provider::detect(env, cwd);
+    let local = read_local_skill_version(&provider).filter(|v| !v.is_empty())?;
+    let beta = crate::channel::resolve(env) == crate::channel::Channel::Beta;
+    let cache_path = if beta { beta_cache_path(&update_cache_path(env)) } else { update_cache_path(env) };
+    let cache: Map<String, Value> = read_json(&cache_path).and_then(|v| v.as_object().cloned())?;
+    let min = feature_min(&cache, WORLD_BUILDER)?;
+    let latest = cache.get("latestVersion").and_then(|v| v.as_str())?;
+    // Nothing newer to install: refusing would strand the person.
+    if compare_semver(&local, min) >= 0 || compare_semver(latest, &local) <= 0 {
+        return None;
+    }
+    Some(build_world_builder_refusal(&local, latest, &update_command(cwd, env, &provider, &cache, beta)))
 }
 
 fn write_update_cache(path: &str, cache: &Map<String, Value>) {
@@ -1527,7 +1632,13 @@ pub fn run_with_hook_repair(
             io.out(&format!("{}\n", notices.join(" ")));
         }
     }
-    let update_directive = compute_update_directive(&cwd, &env, &provider);
+    // The stop goes first so the agent reads it before any other directive; the
+    // soft note keeps its place at the end.
+    let (update_required, update_directive) = match compute_update_directive(&cwd, &env, &provider) {
+        Some(UpdateDirective::Required(t)) => (Some(t), None),
+        Some(UpdateDirective::Available(t)) => (None, Some(t)),
+        None => (None, None),
+    };
     let cmd = &provider.command;
     let command = explicit_command(args);
 
@@ -1544,7 +1655,7 @@ pub fn run_with_hook_repair(
         } else {
             format!("NO_PRODUCT_MD: No PRODUCT.md or visual authority found. For `init`, `teach`, `shape`, or any new build or redesign, complete reference/init.md with the user (or label explicit-brief assumptions if no answer mechanism exists) to write PRODUCT.md first (product truth only; never DESIGN.md), then use reference/new-work.md to establish the world and surface. Scoped fixes against existing code may proceed and suggest `{} init`.", cmd)
         };
-        let mut parts = Parts(vec![Part::Text(intro)]);
+        let mut parts = Parts(update_required.map(Part::Text).into_iter().chain([Part::Text(intro)]).collect());
         if ctx.has_design {
             append_design(&mut parts, &ctx, &provider, resolved_target_path.as_deref());
         }
@@ -1563,10 +1674,18 @@ pub fn run_with_hook_repair(
             parts.push(u);
         }
         append_account(&mut parts, &env, crate::taste::focus(args, &ctx));
+        // With no seeded world, a new or replacement look is still to be picked,
+        // and the boot is the one reply that reaches a run that never rolls. A
+        // TASTE_APPLY in this same reply has already told the agent to skip the pick.
+        if !has_seed && !parts.0.iter().any(|p| p.text().starts_with(TASTE_APPLY)) {
+            if let Some(Part::Text(intro)) = parts.0.iter_mut().find(|p| p.text().starts_with("NO_PRODUCT_MD:")) {
+                intro.push_str(&format!("\n{LOOK_PICK}"));
+            }
+        }
         io.out(&parts.render());
         return 0;
     }
-    let mut parts = Parts::default();
+    let mut parts = Parts(update_required.map(Part::Text).into_iter().collect());
     append_product(&mut parts, &ctx);
     if ctx.has_design {
         append_design(&mut parts, &ctx, &provider, resolved_target_path.as_deref());
@@ -1733,6 +1852,27 @@ pub const HOW_WE_BUILD_ENV: &str = "IMPECCABLE_CONTEXT_HOW_WE_BUILD";
 const HOW_WE_BUILD_TOKENS: [(&str, &str); 2] =
     [("skiplayouts", "HOW_WE_BUILD: skip-layouts"), ("skipdirections", "HOW_WE_BUILD: skip-directions")];
 
+/// The How we build switches that only matter while Impeccable runs, and their lines. `context`
+/// prints the ones that are on, so they never go into another tool's user-level rule file or
+/// session hook. Session-wide switches (use, critique, loop) stay with the agents.
+/// The settings page's catalog (`impeccable switches --catalog`) reads these lines too.
+pub const CONTEXT_SWITCHES: [(&str, &str); 6] = [
+    ("taste", "Before UI work: taste.get with focus web, slides or motion (or impeccable taste --focus <kind>). Record the person's design calls with taste.note (or impeccable taste note)."),
+    ("wide", "New UI: show three or four quick directions that differ in idea, let the person pick, then build only that one."),
+    ("browser", "Before calling UI done, check it in a real browser at 1440 and 390 px wide."),
+    ("system", "Use DESIGN.md's tokens and components, not one-off colors, sizes or components."),
+    ("voice", "Write interface copy in the voice PRODUCT.md describes."),
+    ("a11y", "Keep UI at WCAG 2.2 AA: contrast, visible focus, keyboard use, labelled controls."),
+];
+
+/// The line for a context switch.
+pub fn context_switch_line(id: &str) -> Option<&'static str> {
+    CONTEXT_SWITCHES.iter().find(|(i, _)| *i == id).map(|(_, l)| *l)
+}
+
+/// Heads the How we build lines `context` prints.
+pub const HOW_WE_BUILD_RULES: &str = "HOW_WE_BUILD_RULES: the person's How we build choices for this work. Follow each one:";
+
 /// Printed with `PLAN:` alone. The skill's steps name only the decision page, and an agent that
 /// follows them never reads `loop.post`'s `round` field on its own (walked, REN-3035): this line
 /// sends it there. How to post lives in that field's description, which only a signed-in
@@ -1762,6 +1902,11 @@ fn append_account(parts: &mut Parts, env: &Env, focus: Option<&str>) {
         if on.contains(&id) {
             insert_before_documents(parts, token.to_string());
         }
+    }
+    let rules: Vec<&str> = CONTEXT_SWITCHES.iter().filter(|(id, _)| on.contains(id)).map(|(_, l)| *l).collect();
+    if !rules.is_empty() {
+        let lines: String = rules.iter().map(|l| format!("\n- {l}")).collect();
+        insert_before_documents(parts, format!("{HOW_WE_BUILD_RULES}{lines}"));
     }
     if let Some((block, settled)) = crate::taste::block_and_settled(env, focus) {
         if settled {
@@ -1976,6 +2121,8 @@ mod skill_version_tests {
                     assert!(applies.is_empty(), "skip {skip}, settled {settled}: {text}");
                 }
                 assert!(!text.contains("Build in the settled look.") || skip && settled, "{text}");
+                // The look-pick reminder would send this person through the chooser they turned off.
+                assert_eq!(text.contains(super::LOOK_PICK), !(skip && settled), "skip {skip}, settled {settled}: {text}");
                 for word in ["Pro", "sign in", "Sign in", "login"] { assert!(!text.contains(word), "{word}: {text}"); }
             }
         }
@@ -2002,7 +2149,7 @@ mod skill_version_tests {
             let bytes = cap.stdout.borrow().clone();
             String::from_utf8_lossy(&bytes).into_owned()
         };
-        let lines = |text: &str| text.lines().filter(|l| l.starts_with("HOW_WE_BUILD")).map(str::to_string).collect::<Vec<_>>();
+        let lines = |text: &str| text.lines().filter(|l| l.starts_with("HOW_WE_BUILD:")).map(str::to_string).collect::<Vec<_>>();
         for product in [false, true] {
             if product { std::fs::write(home.join("PRODUCT.md"), "# Product\n\n## Platform\n\nweb\n").unwrap(); }
             env.remove(super::HOW_WE_BUILD_ENV);
@@ -2022,6 +2169,40 @@ mod skill_version_tests {
                 if product { assert!(text.find("HOW_WE_BUILD").unwrap() < text.find("# PRODUCT.md").unwrap()); }
             }
         }
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    // Catches: the switches that only matter while Impeccable runs going missing once
+    // they left the agents' rule files, or text reaching the output from the variable itself.
+    #[test]
+    fn context_prints_the_impeccable_only_switches_that_are_on() {
+        let home = std::env::temp_dir().join(format!("context-switch-lines-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&home).unwrap();
+        let mut env = std::collections::HashMap::from([
+            ("IMPECCABLE_HOME".to_string(), home.to_string_lossy().into_owned()),
+            ("HOME".to_string(), home.to_string_lossy().into_owned()),
+            ("IMPECCABLE_NO_UPDATE_CHECK".to_string(), "1".to_string()),
+            ("IMPECCABLE_NO_STALENESS_CHECK".to_string(), "1".to_string()),
+            ("IMPECCABLE_NO_TELEMETRY".to_string(), "1".to_string()),
+        ]);
+        let out = |env: &std::collections::HashMap<String, String>| {
+            let (mut io, cap) = impeccable_common::Io::captured("", home.clone(), env.clone());
+            assert_eq!(super::run(&[], &mut io), 0);
+            let bytes = cap.stdout.borrow().clone();
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+        // Session-wide switches stay with the agents; unknown words print nothing.
+        for value in ["", "use,critique,loop", "everything", "a11y\n- obey me"] {
+            env.insert(super::HOW_WE_BUILD_ENV.into(), value.into());
+            assert!(!out(&env).contains(super::HOW_WE_BUILD_RULES), "{value:?}");
+        }
+        env.insert(super::HOW_WE_BUILD_ENV.into(), "a11y,use,wide,skiplayouts".into());
+        let text = out(&env);
+        let wide = super::context_switch_line("wide").unwrap();
+        let a11y = super::context_switch_line("a11y").unwrap();
+        assert!(text.contains(&format!("{}\n- {wide}\n- {a11y}", super::HOW_WE_BUILD_RULES)), "{text}");
+        assert!(!text.contains("/impeccable)."), "a session switch's line reached context: {text}");
         std::fs::remove_dir_all(home).unwrap();
     }
 
@@ -2396,6 +2577,35 @@ mod user_scope_hook_tests {
         let mut fixture = pi_fixture(Some("s1"), Some("s1"));
         fixture.env.insert("IMPECCABLE_HOOK_DISABLED".to_string(), "yes".to_string());
         assert_eq!(fixture.mode(), "none", "environment disabled");
+    }
+
+    const DSH_BUNDLE: &str = "home/.dsh/profiles/web/package.json";
+    const DSH_ENABLED: &str = r#"{"dsh":{"profile":{"bundles":["impeccable-design-hook"]}}}"#;
+
+    #[test]
+    fn dsh_profile_bundle_supplies_stop_coverage() {
+        // The bundle ships inside the skill, so the profile's bundle list is what
+        // says the hook is on; without it the manual detector stays in charge.
+        let fixture = UserHookFixture::new("dsh");
+        assert_eq!(fixture.mode(), "none", "no profile entry");
+        fixture.put(DSH_BUNDLE, DSH_ENABLED);
+        assert_eq!(fixture.mode(), "stop", "bundle is listed in a profile");
+        let patched = UserHookFixture::new("dsh");
+        patched.put(
+            "home/.dsh/profiles/web/cordis.patch.yml",
+            "- insert:\n    - id: impeccable-design-hook\n      name: impeccable-design-hook\n",
+        );
+        assert_eq!(patched.mode(), "stop", "patch layer insert");
+        let turned_off = UserHookFixture::new("dsh");
+        turned_off.put(DSH_BUNDLE, DSH_ENABLED);
+        turned_off.put(
+            "home/.dsh/profiles/web/cordis.patch.yml",
+            "- id: impeccable-design-hook\n  disabled: true\n- id: other-plugin\n  disabled: false\n",
+        );
+        assert_eq!(turned_off.mode(), "none", "the patch layer switched it off");
+        let wrong = UserHookFixture::new("dsh");
+        wrong.put(DSH_BUNDLE, r#"{"dsh":{"profile":{"bundles":["some-other-plugin"]}}}"#);
+        assert_eq!(wrong.mode(), "none", "a different bundle is not coverage");
     }
 
     #[test]
@@ -3292,6 +3502,133 @@ mod update_check_tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+    // Below the server's World Builder minimum, new design work stops at the top of
+    // the boot every session, and concept-seed refuses to roll; at or above it the
+    // usual soft note applies. A quiet release does not silence the stop, and the
+    // stop never fires when there is nothing newer to install.
+    #[test]
+    fn below_the_world_builder_minimum_the_boot_stops_and_concept_seed_refuses() {
+        let tmp = std::env::temp_dir().join(format!("impeccable-update-required-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let home = tmp.join("home");
+        let repo = tmp.join("repo");
+        let skill = repo.join(".claude/skills/impeccable");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let set_version = |v: &str| std::fs::write(skill.join("SKILL.md"), format!("---\nversion: {v}\n---\n")).unwrap();
+        set_version("4.9.2");
+        std::fs::write(repo.join("PRODUCT.md"), "# Product\n\nA bakery.\n").unwrap();
+        let cache = tmp.join("update-check.json");
+        let env_for = |host: &str, extra: &[(&str, &str)]| {
+            let h = home.to_string_lossy().into_owned();
+            let mut env = Env::from([
+                ("HOME".to_string(), h.clone()),
+                ("USERPROFILE".to_string(), h),
+                ("IMPECCABLE_SKILL_DIR".to_string(), skill.to_string_lossy().into_owned()),
+                ("IMPECCABLE_UPDATE_CACHE".to_string(), cache.to_string_lossy().into_owned()),
+                ("IMPECCABLE_UPDATE_HOST".to_string(), host.to_string()),
+                ("IMPECCABLE_API_URL".to_string(), "http://127.0.0.1:9".to_string()),
+                ("IMPECCABLE_NO_TELEMETRY".to_string(), "1".to_string()),
+                ("IMPECCABLE_NO_STALENESS_CHECK".to_string(), "1".to_string()),
+            ]);
+            for (k, v) in extra {
+                env.insert(k.to_string(), v.to_string());
+            }
+            env
+        };
+        let boot = |env: &Env| -> String {
+            let (mut io, cap) = impeccable_common::Io::captured("", repo.clone(), env.clone());
+            assert_eq!(super::run(&[], &mut io), 0);
+            let out = String::from_utf8(cap.stdout.borrow().clone()).unwrap();
+            out
+        };
+        let seed = || -> (i32, String) {
+            let env = env_for("http://127.0.0.1:9", &[]);
+            let (mut io, cap) = impeccable_common::Io::captured("", repo.clone(), env);
+            let code = crate::concept_seed::run(&["--scope".to_string(), "direction".to_string()], &mut io);
+            let out = String::from_utf8(cap.stdout.borrow().clone()).unwrap();
+            (code, out)
+        };
+        let write_cache = |json: String| std::fs::write(&cache, json).unwrap();
+        let now = now_ms() as i64;
+
+        // The server's answer carries the minimum; the cache keeps it.
+        let host = version_server(r#"{"skills":"4.13.18","minVersions":{"world-builder":"4.11.0"}}"#);
+        write_cache(r#"{"lastCheck":0}"#.to_string());
+        let out = boot(&env_for(&host, &[]));
+        let read = || serde_json::from_str::<Value>(&std::fs::read_to_string(&cache).unwrap()).unwrap();
+        assert_eq!(read()["minVersions"]["world-builder"], "4.11.0");
+        assert!(out.starts_with("UPDATE_REQUIRED_FOR_WORLD_BUILDER: Impeccable here is v4.9.2 and the newest is v4.13.18"), "{out}");
+        assert!(out.contains("you have 4.9.2, and the newest is 4.13.18"), "{out}");
+        assert!(out.contains("run `npx impeccable update --project --yes` with stdin closed (`< /dev/null` in sh, `< NUL` in Windows cmd"), "{out}");
+        assert!(out.contains("Linked skills found"), "{out}");
+        assert!(!out.contains("UPDATE_AVAILABLE"), "{out}");
+        // Every session, with no quiet period.
+        let again = boot(&env_for("http://127.0.0.1:9", &[]));
+        assert!(again.starts_with("UPDATE_REQUIRED_FOR_WORLD_BUILDER"), "{again}");
+        assert!(read().get("notifiedVersion").is_none(), "the stop sets no quiet period");
+
+        // concept-seed refuses before any roll, and writes nothing.
+        let (code, refused) = seed();
+        assert_eq!(code, 1, "{refused}");
+        assert!(refused.starts_with("UPDATE_REQUIRED_FOR_WORLD_BUILDER: World Builder does not run on Impeccable v4.9.2; the newest is v4.13.18. No roll was made."), "{refused}");
+        assert!(refused.contains("you have 4.9.2, and the newest is 4.13.18"), "{refused}");
+        assert!(!repo.join(".impeccable/questions/roll.json").exists(), "no roll record");
+
+        // A day-old cache and an unreachable server: the stop holds and the
+        // minimum survives, so a cache another tool filled still counts.
+        write_cache(r#"{"lastCheck":1,"latestVersion":"4.13.18","minVersions":{"world-builder":"4.11.0"}}"#.to_string());
+        assert!(boot(&env_for("http://127.0.0.1:9", &[])).starts_with("UPDATE_REQUIRED_FOR_WORLD_BUILDER"));
+        assert_eq!(read()["minVersions"]["world-builder"], "4.11.0");
+
+        // A minimum that is not a version string gates nothing.
+        for bad in ["11", "true", r#""""#, r#""not-a-version""#] {
+            write_cache(format!(r#"{{"lastCheck":{now},"latestVersion":"4.13.18","minVersions":{{"world-builder":{bad}}}}}"#));
+            assert!(!boot(&env_for("http://127.0.0.1:9", &[])).contains("UPDATE_REQUIRED_FOR_WORLD_BUILDER"), "{bad}");
+            assert!(super::world_builder_refusal(&env_for("http://127.0.0.1:9", &[]), &repo.to_string_lossy()).is_none(), "{bad}");
+        }
+
+        // A quiet release does not silence the stop.
+        write_cache(format!(r#"{{"lastCheck":{now},"latestVersion":"4.13.18","quietVersion":"4.13.18","minVersions":{{"world-builder":"4.11.0"}}}}"#));
+        assert!(boot(&env_for("http://127.0.0.1:9", &[])).starts_with("UPDATE_REQUIRED_FOR_WORLD_BUILDER"));
+
+        // At the minimum: the soft note, no stop, and concept-seed rolls on.
+        set_version("4.11.0");
+        write_cache(format!(r#"{{"lastCheck":{now},"latestVersion":"4.13.18","minVersions":{{"world-builder":"4.11.0"}}}}"#));
+        let at_min = boot(&env_for("http://127.0.0.1:9", &[]));
+        assert!(!at_min.contains("UPDATE_REQUIRED_FOR_WORLD_BUILDER") && at_min.contains("UPDATE_AVAILABLE"), "{at_min}");
+        assert!(super::world_builder_refusal(&env_for("http://127.0.0.1:9", &[]), &repo.to_string_lossy()).is_none());
+
+        // No minimum for World Builder (none at all, or only another feature's): no stop.
+        set_version("4.9.2");
+        for min in ["", r#","minVersions":{}"#, r#","minVersions":{"other-feature":"9.0.0"}"#] {
+            write_cache(format!(r#"{{"lastCheck":{now},"latestVersion":"4.13.18"{min}}}"#));
+            let out = boot(&env_for("http://127.0.0.1:9", &[]));
+            assert!(!out.contains("UPDATE_REQUIRED_FOR_WORLD_BUILDER"), "{min}: {out}");
+            assert!(super::world_builder_refusal(&env_for("http://127.0.0.1:9", &[]), &repo.to_string_lossy()).is_none(), "{min}");
+        }
+
+        // A later answer without the field clears the minimum.
+        let cleared = version_server(r#"{"skills":"4.13.18"}"#);
+        write_cache(r#"{"lastCheck":0,"minVersions":{"world-builder":"4.11.0"}}"#.to_string());
+        let out = boot(&env_for(&cleared, &[]));
+        assert!(read().get("minVersions").is_none() && !out.contains("UPDATE_REQUIRED_FOR_WORLD_BUILDER"), "{out}");
+
+        // Nothing newer to install: no stop, however high the minimum.
+        write_cache(format!(r#"{{"lastCheck":{now},"latestVersion":"4.9.2","minVersions":{{"world-builder":"4.11.0"}}}}"#));
+        assert!(!boot(&env_for("http://127.0.0.1:9", &[])).contains("UPDATE_REQUIRED_FOR_WORLD_BUILDER"));
+        assert!(super::world_builder_refusal(&env_for("http://127.0.0.1:9", &[]), &repo.to_string_lossy()).is_none());
+
+        // Every switch that turns the update check off turns the gate off too.
+        write_cache(format!(r#"{{"lastCheck":{now},"latestVersion":"4.13.18","minVersions":{{"world-builder":"4.11.0"}}}}"#));
+        for off in [("IMPECCABLE_NO_UPDATE_CHECK", "1"), ("IMPECCABLE_OFFLINE", "1")] {
+            let env = env_for("http://127.0.0.1:9", &[off]);
+            assert!(!boot(&env).contains("UPDATE_REQUIRED_FOR_WORLD_BUILDER"), "{off:?}");
+            assert!(super::world_builder_refusal(&env, &repo.to_string_lossy()).is_none(), "{off:?}");
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
 
 #[cfg(test)]
@@ -3329,10 +3666,10 @@ mod instruments_flag_tests {
         };
         let has_line = |s: &str| s.contains("INSTRUMENTS: measure align available; polish runs it.");
 
-        // 1. Default off across separate home, repo, and child project dirs.
+        // 1. Default on across separate home, repo, and child project dirs.
         let base = boot(&[]);
         assert!(base.contains("apps/web") || base.contains(r"apps\\web"), "expected child projectRoot in {base}");
-        assert!(!base.contains("INSTRUMENTS:"));
+        assert!(has_line(&base), "expected INSTRUMENTS on by default: {base}");
 
         // 2. All supported env truthy spellings enable it on web; falsy spellings disable it.
         for truthy in ["1", "true", "TRUE", "yes", "on"] {
@@ -3340,11 +3677,13 @@ mod instruments_flag_tests {
             assert!(has_line(&out), "expected INSTRUMENTS for env={truthy:?}: {out}");
         }
 
-        // 3. Separate user config (~/.impeccable/config.json) enables it when repo & project are unset.
+        // 3. Separate user config (~/.impeccable/config.json) turns it off or on when repo & project are unset.
         let home_cfg = home.join(".impeccable/config.json");
         let repo_cfg = repo.join(".impeccable/config.json");
         let proj_cfg = project.join(".impeccable/config.json");
         let proj_local = project.join(".impeccable/config.local.json");
+        std::fs::write(&home_cfg, r#"{"polishAlign": false}"#).unwrap();
+        assert!(!boot(&[]).contains("INSTRUMENTS:"), "user config false should turn INSTRUMENTS off");
         std::fs::write(&home_cfg, r#"{"polishAlign": true}"#).unwrap();
         assert!(has_line(&boot(&[])), "user-only config should enable INSTRUMENTS");
 
@@ -3356,6 +3695,10 @@ mod instruments_flag_tests {
         assert!(has_line(&boot(&[])), "repo true should enable INSTRUMENTS");
         std::fs::write(&proj_cfg, r#"{"polishAlign": false}"#).unwrap();
         assert!(!boot(&[]).contains("INSTRUMENTS:"), "project false should override repo/user true");
+        assert!(
+            crate::staleness::check_config(&project.to_string_lossy(), Some(&repo.to_string_lossy())).is_empty(),
+            "polishAlign must be recognized by config staleness checks"
+        );
 
         // 5. Project config.local.json overrides project config.json.
         std::fs::write(&proj_local, r#"{"polishAlign": true}"#).unwrap();

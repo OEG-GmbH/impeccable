@@ -78,10 +78,9 @@ fn with_note(name: &str, note: &str) -> String {
     }
 }
 
-/// Active paid or trial plan line for plain `impeccable status` output.
-/// Free and unknown/missing tiers return `None` so free accounts are never
-/// steered toward paid plans.
-fn plan_line(v: &Value) -> Option<String> {
+/// Active paid or trial plan line for plain `impeccable status` and `impeccable whoami`,
+/// so the two name one plan. Free and unknown/missing tiers return `None`.
+pub(crate) fn plan_line(v: &Value) -> Option<String> {
     let plan = v.get("plan")?.as_object()?;
     let tier = plan.get("tier")?.as_str()?;
     let label = match tier {
@@ -157,6 +156,16 @@ pub fn account_label(account: &Account, setup: Option<&Value>) -> String {
         who
     } else {
         format!("{who} · {}", account.display_name())
+    }
+}
+
+/// The first line of `status` and `whoami`: the person by name when the setup answer
+/// names them, else the service.
+pub(crate) fn signed_in_line(account: &Account, setup: Option<&Value>) -> String {
+    if setup.and_then(person_label).is_some() {
+        format!("Signed in as {}.\n", account_label(account, setup))
+    } else {
+        format!("Signed in to {}.\n", account.display_name())
     }
 }
 
@@ -247,6 +256,77 @@ pub(crate) fn lines_for(v: &Value, env: Option<&std::collections::HashMap<String
     out
 }
 
+/// What the plan adds, as the service lists it (`news`): each name with the words that use it. Empty on Free, or
+/// from a service that doesn't send the list.
+fn news_rows(v: &Value) -> Vec<(String, String)> {
+    v["news"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|n| {
+            let name = n["name"].as_str().map(clean).filter(|s| !s.is_empty())?;
+            let say = n["say"].as_str().map(clean).filter(|s| !s.is_empty())?;
+            Some((name.to_string(), format!("\"{say}\"")))
+        })
+        .collect()
+}
+
+/// "New in your Impeccable" as plain lines, for an agent, a pipe or `impeccable pro`; None when there is nothing new.
+pub fn news_text(v: &Value) -> Option<String> {
+    let rows = news_rows(v);
+    if rows.is_empty() {
+        return None;
+    }
+    let width = rows.iter().map(|(n, _)| n.chars().count()).max().unwrap_or(0);
+    let mut out = String::from("New in your Impeccable. Say any of these to your agent:\n");
+    for (name, say) in &rows {
+        out.push_str(&format!("  {name}{}  {say}\n", " ".repeat(width - name.chars().count())));
+    }
+    Some(out)
+}
+
+/// How long `impeccable pro` waits for the news before printing its help without it.
+pub const NEWS_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// [`news_text`] for `impeccable pro`, whose help must never wait on it: read with a sign-in that never prompts (no
+/// macOS Keychain dialog an agent's run would wait on) and within [`NEWS_DEADLINE`]. None when signed out, when the
+/// sign-in can only be read with a prompt, or when the read is slow or fails.
+pub fn news_quietly(io: &Io, account: &Account) -> Option<String> {
+    news_quietly_by(io, account, std::time::Instant::now() + NEWS_DEADLINE)
+}
+
+fn news_quietly_by(io: &Io, account: &Account, by: std::time::Instant) -> Option<String> {
+    let mut session = Session::load_quietly(account).ok()?;
+    let left = by.saturating_duration_since(std::time::Instant::now());
+    if left.is_zero() {
+        return None;
+    }
+    session.client = crate::http::Client::with_deadline(account, left);
+    let cwd = io.cwd.to_string_lossy().into_owned();
+    let key = crate::repo::critique_repo(&cwd, &io.env).map(|(key, _)| key);
+    let headers: Vec<(&str, &str)> = key.as_deref().map(|k| (PROJECT_HEADER, k)).into_iter().collect();
+    let v = session.get_by_with(PATH, by, &headers).ok().filter(usable)?;
+    news_text(&v)
+}
+
+/// Login's last block: what the plan adds, at a terminal as a summary under "You're signed in", else as
+/// plain lines on stderr beside login's other words, where the agent that ran login reads them.
+pub fn print_news(io: &mut Io, v: &Value) {
+    let rows = news_rows(v);
+    if rows.is_empty() {
+        return;
+    }
+    if let Some(steps) = impeccable_common::steps::Steps::new(io) {
+        let rows: Vec<(&str, String)> = rows.iter().map(|(n, s)| (n.as_str(), s.clone())).collect();
+        steps.summary(io, "New in your Impeccable", &rows);
+        steps.details(io, &["Say any of these to your agent.".to_string()]);
+        return;
+    }
+    if let Some(text) = news_text(v) {
+        io.err(&format!("\n{text}"));
+    }
+}
+
 /// The `current` project's line, when the service knows this folder.
 fn project_line(v: &Value) -> Option<String> {
     let p = v["projects"].as_array()?.iter().find(|p| p["current"] == true)?;
@@ -256,6 +336,9 @@ fn project_line(v: &Value) -> Option<String> {
         None => format!("This project: {name}.\n"),
     })
 }
+
+/// The places the service picks `next` from; nothing else is ever promoted to it.
+const NEXT_PLACES: [&str; 4] = ["agent", "agent-tools", "extension", "github"];
 
 /// `login`'s closing lines, after its follow-ups, for the account this environment names: on stderr with the
 /// rest of login's words, so stdout keeps only what a script reads, and quiet when the read fails. When login just gave
@@ -299,12 +382,14 @@ fn closing(mut v: Value, tools_added: bool, named: bool) -> Value {
     };
     if v["next"].is_object() && is_suppressed(&v["next"]) {
         // Promote the next remaining eligible step from `places` so the person
-        // still gets one clear next step instead of a dead end.
+        // still gets one clear next step instead of a dead end. Only from the places
+        // the service itself picks a next step from: Loop is never the next step.
         let replacement = v["places"]
             .as_array()
             .into_iter()
             .flatten()
             .filter(|p| p["state"] == "off")
+            .filter(|p| NEXT_PLACES.contains(&p["kind"].as_str().unwrap_or("")))
             .filter_map(|p| p.get("step").filter(|s| s.is_object()))
             .find(|s| s["id"] != "upgrade" && !is_suppressed(s))
             .cloned()
@@ -312,6 +397,11 @@ fn closing(mut v: Value, tools_added: bool, named: bool) -> Value {
         v["next"] = replacement;
     }
     v
+}
+
+/// The setup answer through a session already loaded (`whoami`'s), when it is one this client can draw.
+pub(crate) fn read_in(session: &mut Session, io: &Io) -> Option<Value> {
+    read(session, &io.cwd.to_string_lossy(), &io.env).ok().filter(usable)
 }
 
 /// The service's setup answer for this folder, when it gave one this client can draw.
@@ -345,14 +435,14 @@ pub fn plan_includes_loop(v: &Value) -> bool {
     matches!(v["plan"]["tier"].as_str(), Some(tier) if tier != "free")
 }
 
-const USAGE: &str = "Usage: impeccable status [--json]\n\nShows what Impeccable is connected to for your account (your agent, its tools,\nLoop, the Chrome extension and GitHub pull requests), this project when your\naccount knows it, and the one next step.\n\n  --json   Print the account service's answer as it came.\n";
+const USAGE: &str = "Usage: impeccable status [--json]\n\nShows what Impeccable is connected to for your account (your agent, its tools,\nLoop, the Chrome extension and GitHub pull requests), this project when your\naccount knows it, and the one next step.\n\n  --json   Print the account service's answer as it came, or one object saying\n           why there is none.\n\nExits 4 when you aren't signed in.\n";
 
 /// `impeccable status [--json]`.
 pub fn run(args: &[String], io: &mut Io) -> i32 {
-    run_with(args, io, false, &|_| String::new())
+    run_with(args, io, false, &|_, _| String::new())
 }
 
-/// `run`, with `local` building (only when text output prints it) what this machine knows that the service doesn't, such as the
+/// `run`, with `local` building (only when text output prints it, from the service's answer) what this machine adds, such as the
 /// Impeccable block in each agent's rule file) printed after the project line and before
 /// the service's own lines, so the next step stays last. The JSON form never carries it.
 /// When `local_mcp_registered` is true, an `"off"` `agent-tools` place is displayed as
@@ -361,23 +451,31 @@ pub fn run_with(
     args: &[String],
     io: &mut Io,
     local_mcp_registered: bool,
-    local: &dyn Fn(&Io) -> String,
+    local: &dyn Fn(&Io, &Value) -> String,
 ) -> i32 {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         io.out(USAGE);
         return 0;
     }
+    let json = args.iter().any(|a| a == "--json");
+    // With --json stdout is always one JSON object: what went wrong, beside the line on stderr.
+    let fail = |io: &mut Io, line: &str| {
+        if json {
+            io.out(&format!("{}\n", serde_json::json!({ "error": line })));
+        }
+        io.err(&format!("{line}\n"));
+        1
+    };
     if args.iter().any(|a| a != "--json") {
+        if json {
+            io.out(&format!("{}\n", serde_json::json!({ "error": "bad-usage" })));
+        }
         io.err(USAGE);
         return 1;
     }
-    let json = !args.is_empty();
     let account = match Account::from_env(&io.env) {
         Ok(a) => a,
-        Err(e) => {
-            io.err(&format!("{e}.\n"));
-            return 1;
-        }
+        Err(e) => return fail(io, &format!("{e}.")),
     };
     let cwd = io.cwd.to_string_lossy().into_owned();
     let env = io.env.clone();
@@ -390,7 +488,7 @@ pub fn run_with(
                     "signInNeeded": reason.as_str(),
                 });
                 io.out(&format!("{v}\n"));
-                return 1;
+                return crate::next_step::SIGNED_OUT;
             }
             Err(e) => Err(e),
         }
@@ -401,40 +499,38 @@ pub fn run_with(
     let v = match result {
         Ok(v) if usable(&v) => v,
         Ok(_) => {
-            io.err(&format!(
-                "Couldn't read your setup: the account service answered in a shape this version doesn't know. Run {}.\n",
-                crate::next_step::command(&io.env, "update")
-            ));
-            return 1;
+            let update = crate::next_step::command(&io.env, "update");
+            return fail(io, &format!("Couldn't read your setup: the account service answered in a shape this version doesn't know. Run {update}."));
         }
-        Err(SessionError::NotSignedIn | SessionError::Expired) => {
-            // Not an error, and no pitch: Impeccable is whole without an account (REN-2886, REN-3177).
+        // 401: a sign-in the service still refuses after a refresh.
+        Err(SessionError::NotSignedIn | SessionError::Expired | SessionError::Api(ApiError::Status { status: 401, .. })) => {
+            if json {
+                io.out("{\"signedIn\":false}\n");
+            }
+            // No pitch: Impeccable is whole without an account (REN-2886, REN-3177). The code still says so, as every
+            // command that reads the account does (REN-4676).
             io.err("Not signed in. Detection and the skill work without an account.\n");
-            // --json promises the service's answer as it came; signed out there is none, so a script still sees a failure.
-            return i32::from(json);
+            return crate::next_step::SIGNED_OUT;
         }
         Err(SessionError::Api(ApiError::Status { status: 404, .. })) => {
-            io.err("Couldn't read your setup: this account service doesn't offer it yet.\n");
-            return 1;
+            return fail(io, "Couldn't read your setup: this account service doesn't offer it yet.");
         }
         Err(SessionError::KeychainMigrationRefused(msg)) => {
+            if json {
+                let needed = crate::session::SignInNeeded::KeychainRefused.as_str();
+                io.out(&format!("{}\n", serde_json::json!({ "signedIn": false, "signInNeeded": needed })));
+            }
             io.err(&format!("{msg}\n"));
-            return 1;
+            return crate::next_step::SIGNED_OUT;
         }
-        Err(e) => {
-            io.err(&format!("Couldn't read your setup: {e}.\n"));
-            return 1;
-        }
+        Err(e) if crate::codex::blocked(&io.env, &e) => return fail(io, crate::codex::BLOCKED),
+        Err(e) => return fail(io, &format!("Couldn't read your setup: {e}.")),
     };
     if json {
         io.out(&format!("{v}\n"));
         return 0;
     }
-    if person_label(&v).is_some() {
-        io.out(&format!("Signed in as {}.\n", account_label(&account, Some(&v))));
-    } else {
-        io.out(&format!("Signed in to {}.\n", account.display_name()));
-    }
+    io.out(&signed_in_line(&account, Some(&v)));
     if let Some(line) = plan_line(&v) {
         io.out(&line);
     }
@@ -442,7 +538,7 @@ pub fn run_with(
         io.out(&line);
     }
     // Built only here, where it prints: help, --json and errors never read the files.
-    let local = local(io);
+    let local = local(io, &v);
     io.out(&local);
     let shown = if local_mcp_registered { closing(v, true, false) } else { v };
     io.out(&lines_for(&shown, Some(&io.env)));
@@ -461,6 +557,20 @@ mod tests {
         assert_eq!(closing(with("github"), true, false)["next"]["place"], "github");
         // Greptile on #1944: the CLI's own "impeccable loop connect" sentence already printed, so the closing lines
         // don't name it again; without that sentence they still do.
+        // Loop is never promoted to the next step, so with only Loop left there is none.
+        let only_loop = json!({
+            "next": { "id": "x", "place": "agent-tools", "label": "L", "url": null, "command": "c" },
+            "places": [
+                { "kind": "agent-tools", "state": "off", "step": { "id": "x", "place": "agent-tools", "label": "L", "command": "c" } },
+                { "kind": "extension", "state": "off", "step": null },
+                { "kind": "loop", "state": "off", "step": { "id": "try-loop", "place": "loop", "label": "Try Loop", "command": "npx impeccable loop install" } },
+                { "kind": "github", "state": "off", "step": { "id": "gh", "place": "github", "label": "Add to GitHub", "url": "https://github.com/apps/x" } },
+            ],
+        });
+        assert_eq!(closing(only_loop.clone(), true, false)["next"]["id"], "gh");
+        let mut no_github = only_loop;
+        no_github["places"][3]["step"] = Value::Null;
+        assert!(closing(no_github, true, false)["next"].is_null());
         let repair = json!({ "next": { "id": "repair-agent", "place": "agent", "label": "Repair", "url": null, "command": "npx impeccable loop connect" } });
         assert!(closing(repair.clone(), false, true)["next"].is_null());
         assert_eq!(closing(repair, false, false)["next"]["id"], "repair-agent");
@@ -506,7 +616,8 @@ mod tests {
         assert!(text.contains("Connected: Impeccable CLI, MCP tools (ready on next agent session), telepathy.\n"), "{text}");
         assert!(text.contains("Not connected yet: Loop.\n"), "{text}");
         assert!(!text.contains("Not connected yet: MCP tools"), "{text}");
-        assert!(text.contains("Next: Get it for Mac: npx impeccable loop install\n"), "{text}");
+        // Loop is never promoted to the next step: the service never makes it one.
+        assert!(!text.contains("loop install"), "{text}");
 
         // Both bare `impeccable …` and `npx impeccable …` service commands follow IMPECCABLE_SELF.
         let beta_env = std::collections::HashMap::from([(
@@ -635,5 +746,87 @@ mod tests {
 
         let escaped = json!({ "plan": { "tier": "pro", "trialEndsAt": "2026-12-28\u{1b}[31m" } });
         assert_eq!(plan_line(&escaped).as_deref(), Some("Plan: Pro trial (ends 2026-12-28[31m).\n"));
+    }
+    fn with_news(news: Value) -> Value {
+        let mut v = example();
+        v["plan"]["tier"] = json!("pro");
+        v["news"] = news;
+        v
+    }
+
+    // Catches: the news block appearing on a read without a usable list, a malformed item breaking the rest, or a
+    // service string reaching the terminal with control or bidi characters in it.
+    #[test]
+    fn news_lists_only_named_items_with_words_and_cleans_them() {
+        assert!(news_rows(&example()).is_empty());
+        assert_eq!(news_text(&example()), None);
+        for bad in [json!(null), json!("Worlds"), json!({ "name": "Worlds", "say": "x" }), json!([])] {
+            assert_eq!(news_text(&with_news(bad.clone())), None, "{bad}");
+        }
+        let v = with_news(json!([
+            { "id": "worlds", "name": "Worlds", "say": "Give this app a look" },
+            { "id": "no-say", "name": "Taste" },
+            { "id": "no-name", "say": "Remember this" },
+            { "id": "numbers", "name": 7, "say": "x" },
+            { "id": "blank", "name": "\u{200B}", "say": "x" },
+            "not an object",
+            { "id": "foundations", "name": "Found\u{1b}[31mations", "say": "What is\u{202E} this app missing?\n" }
+        ]));
+        assert_eq!(
+            news_rows(&v),
+            vec![
+                ("Worlds".to_string(), "\"Give this app a look\"".to_string()),
+                ("Found[31mations".to_string(), "\"What is this app missing?\"".to_string()),
+            ]
+        );
+        assert_eq!(
+            news_text(&v).as_deref(),
+            Some("New in your Impeccable. Say any of these to your agent:\n  Worlds           \"Give this app a look\"\n  Found[31mations  \"What is this app missing?\"\n")
+        );
+    }
+
+    // Catches: the column drifting when a name has characters wider than one byte.
+    #[test]
+    fn news_names_line_up_by_character_not_byte() {
+        let v = with_news(json!([
+            { "id": "a", "name": "Café", "say": "one" },
+            { "id": "b", "name": "Worlds", "say": "two" }
+        ]));
+        assert_eq!(
+            news_text(&v).as_deref(),
+            Some("New in your Impeccable. Say any of these to your agent:\n  Café    \"one\"\n  Worlds  \"two\"\n")
+        );
+    }
+
+    // Catches: login's news going to stdout (which a script reads) or printing anything for a read without news.
+    #[test]
+    fn print_news_writes_plain_lines_to_stderr_away_from_a_terminal() {
+        let (mut io, cap) = Io::captured("", std::env::temp_dir(), Default::default());
+        print_news(&mut io, &example());
+        assert!(cap.stderr.borrow().is_empty());
+        let v = with_news(json!([{ "id": "worlds", "name": "Worlds", "say": "Give this app a look" }]));
+        print_news(&mut io, &v);
+        assert!(cap.stdout.borrow().is_empty());
+        assert_eq!(
+            String::from_utf8(cap.stderr.borrow().clone()).unwrap(),
+            "\nNew in your Impeccable. Say any of these to your agent:\n  Worlds  \"Give this app a look\"\n"
+        );
+    }
+
+    // Catches: `impeccable pro` touching the service, or creating account state, for a person who never signed in,
+    // and reading on after its deadline.
+    #[test]
+    fn quiet_news_reads_nothing_when_signed_out_or_out_of_time() {
+        let home = std::env::temp_dir().join(format!("pro-news-{}", crate::oauth::random_b64(12)));
+        let env: std::collections::HashMap<String, String> =
+            [("IMPECCABLE_HOME".to_string(), home.to_string_lossy().into_owned())].into();
+        let (io, _) = Io::captured("", std::env::temp_dir(), env.clone());
+        let account = Account::from_env(&env).unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(news_quietly(&io, &account), None);
+        assert_eq!(news_quietly_by(&io, &account, std::time::Instant::now()), None);
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+        assert!(!home.join("account").exists(), "a signed-out read left account state behind");
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

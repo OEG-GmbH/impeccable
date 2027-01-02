@@ -43,6 +43,8 @@ pub struct Knobs {
     pub design_read_denied: bool,
     pub critiques: bool,
     pub critiques_denied: bool,
+    /// Answer an attach that carries marks with 400, as the service does for a bad mark.
+    pub refuse_marks: bool,
     /// When true, OAuth metadata advertises `impeccable_critique_uploads: false`.
     pub critique_uploads_off: bool,
     /// When true, OAuth metadata omits `impeccable_critique_uploads` entirely (simulates older servers).
@@ -106,6 +108,8 @@ pub struct Record {
     pub foundations: Vec<serde_json::Value>,
     pub critiques: Vec<serde_json::Value>,
     pub captures: Vec<serde_json::Value>,
+    /// Attaches refused for their marks ([`Knobs::refuse_marks`]).
+    pub refused_attaches: usize,
     capture_reservations: HashMap<String, (String, usize, bool)>,
     /// Each prototype record, as `POST /cli/v1/prototypes` parsed it.
     pub prototypes: Vec<serde_json::Value>,
@@ -128,6 +132,8 @@ pub struct Record {
     pub world_rolls: Vec<(String, Option<String>, Option<String>, bool)>,
     /// Each JSON body sent to an extra route ([`Fake::route`]), with its path.
     pub bodies: Vec<(String, serde_json::Value)>,
+    /// Each request to an extra route ([`Fake::route`]): its path and its query.
+    pub routed: Vec<(String, String)>,
     codes: HashMap<String, (String, String, String)>,
     grant_scopes: HashMap<u64, String>,
     live_refresh: HashSet<String>,
@@ -177,6 +183,9 @@ pub struct Fake {
     pub url: String,
     pub knobs: Arc<Mutex<Knobs>>,
     pub record: Arc<Mutex<Record>>,
+    /// Every home `env` made, removed when the fake goes: a test that copies the debug binary
+    /// into a home leaks about 111 MiB a run without it.
+    homes: Mutex<Vec<TempHome>>,
 }
 
 impl Fake {
@@ -196,7 +205,7 @@ impl Fake {
                 std::thread::spawn(move || serve(stream, &u, &k, &r));
             }
         });
-        Fake { url, knobs, record }
+        Fake { url, knobs, record, homes: Mutex::new(Vec::new()) }
     }
 
     pub fn hits(&self, path: &str) -> usize {
@@ -251,7 +260,7 @@ impl Fake {
 
     /// An env for one test: a fresh IMPECCABLE_HOME, this service, the file backend.
     pub fn env(&self, name: &str) -> HashMap<String, String> {
-        let home = temp_home(name);
+        let home = temp_home(name).keep_in(&self.homes);
         // Someone who installed the skill already, globally: `login` only signs them in.
         let skill = home.join(".claude/skills/impeccable");
         std::fs::create_dir_all(&skill).unwrap();
@@ -283,12 +292,44 @@ impl Fake {
     }
 }
 
-pub fn temp_home(name: &str) -> PathBuf {
+/// A fresh folder under the system temp dir, removed when it goes out of scope (or, through
+/// [`Fake::env`], when the fake does).
+pub struct TempHome(PathBuf);
+
+impl TempHome {
+    /// Hands the folder to `homes` and returns its path, so it lives as long as that list.
+    fn keep_in(self, homes: &Mutex<Vec<TempHome>>) -> PathBuf {
+        let path = self.0.clone();
+        homes.lock().unwrap().push(self);
+        path
+    }
+}
+
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl std::ops::Deref for TempHome {
+    type Target = PathBuf;
+    fn deref(&self) -> &PathBuf {
+        &self.0
+    }
+}
+
+impl AsRef<std::path::Path> for TempHome {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+pub fn temp_home(name: &str) -> TempHome {
     let dir =
         std::env::temp_dir().join(format!("impeccable-account-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    dir
+    TempHome(dir)
 }
 
 /// What a browser does with the authorization URL: follow the consent
@@ -393,6 +434,7 @@ fn serve(mut stream: TcpStream, issuer: &str, knobs: &Mutex<Knobs>, record: &Mut
         if path.starts_with("/cli/") && !authorized {
             (401, vec![], vec![])
         } else {
+            record.lock().unwrap().routed.push((path.to_string(), query.to_string()));
             if let Ok(sent) = serde_json::from_slice(&body) {
                 record.lock().unwrap().bodies.push((path.to_string(), sent));
             }
@@ -415,11 +457,11 @@ fn serve(mut stream: TcpStream, issuer: &str, knobs: &Mutex<Knobs>, record: &Mut
                 } else if method == "POST" && path == "/cli/v1/critiques/captures" {
                     let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
                     assert_eq!(v.as_object().unwrap().len(), 3);
-                    assert_eq!(v["contentType"], "image/webp");
+                    assert_eq!(v["contentType"], "image/jpeg");
                     let hash = v["sha256"].as_str().unwrap();
                     assert!(hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
                     let bytes = v["bytes"].as_u64().unwrap() as usize;
-                    assert!((12..=300 * 1024).contains(&bytes));
+                    assert!((12..=300_000).contains(&bytes));
                     let held = r.capture_reservations.iter().find(|(_, (h, _, done))| h == hash && *done).map(|(k, _)| k.clone());
                     if let Some(key) = held {
                         json(200, serde_json::json!({"key": key}))
@@ -431,12 +473,11 @@ fn serve(mut stream: TcpStream, issuer: &str, knobs: &Mutex<Knobs>, record: &Mut
                 } else if path.starts_with("/cli/v1/critiques/captures/") {
                     let key = path.strip_prefix("/cli/v1/critiques/captures/").unwrap();
                     let (hash, size, done) = r.capture_reservations.get_mut(key).expect("reserved key");
-                    assert_eq!(headers.get("content-type").map(String::as_str), Some("image/webp"));
+                    assert_eq!(headers.get("content-type").map(String::as_str), Some("image/jpeg"));
                     assert_eq!(headers["content-length"].parse::<usize>().unwrap(), body.len());
                     assert_eq!(*size, body.len());
-                    assert!(body.len() <= 300 * 1024 && body.len() >= 12);
-                    assert_eq!(&body[..4], b"RIFF");
-                    assert_eq!(&body[8..12], b"WEBP");
+                    assert!(body.len() <= 300_000 && body.len() >= 12);
+                    assert_eq!(&body[..3], &[0xFF, 0xD8, 0xFF]);
                     assert_eq!(*hash, sha256_hex(&body));
                     *done = true;
                     json(200, serde_json::json!({"key": key}))
@@ -449,8 +490,32 @@ fn serve(mut stream: TcpStream, issuer: &str, knobs: &Mutex<Knobs>, record: &Mut
                         assert_eq!(v.as_object().unwrap().len(), 1);
                         let captures = v["captures"].as_array().unwrap();
                         assert!((1..=8).contains(&captures.len()));
+                        assert!(body.len() <= 24 * 1024);
+                        let marked = captures.iter().any(|c| c.get("marks").is_some());
+                        if marked && knobs.lock().unwrap().refuse_marks {
+                            r.refused_attaches += 1;
+                            json(400, serde_json::json!({"error": "invalid", "field": "captures"}))
+                        } else {
                         for c in captures {
-                            assert!(c.as_object().unwrap().keys().all(|k| ["key", "viewport", "width", "height", "label"].contains(&k.as_str())));
+                            assert!(c.as_object().unwrap().keys().all(|k| ["key", "viewport", "width", "height", "label", "marks", "cut"].contains(&k.as_str())));
+                            if let Some(cut) = c.get("cut") { assert_eq!(cut, &serde_json::Value::Bool(true), "false is refused"); }
+                            // The service's own rule: any bad mark refuses the whole attach.
+                            if let Some(marks) = c.get("marks") {
+                                let (w, h) = (c["width"].as_u64().unwrap(), c["height"].as_u64().unwrap());
+                                let marks = marks.as_array().unwrap();
+                                assert!((1..=24).contains(&marks.len()));
+                                let mut ids = std::collections::HashSet::new();
+                                for m in marks {
+                                    assert_eq!(m.as_object().unwrap().len(), 2);
+                                    let id = m["id"].as_str().unwrap();
+                                    let b = id.as_bytes();
+                                    assert!((2..=3).contains(&b.len()) && b[0].is_ascii_uppercase() && (b'1'..=b'9').contains(&b[1]) && b[2..].iter().all(u8::is_ascii_digit), "{id}");
+                                    assert!(ids.insert(id.to_string()));
+                                    let bx: Vec<u64> = m["box"].as_array().unwrap().iter().map(|n| n.as_u64().unwrap()).collect();
+                                    assert_eq!(bx.len(), 4);
+                                    assert!(bx[0] < w && bx[1] < h && bx[2] >= 1 && bx[3] >= 1 && bx[0] + bx[2] <= w && bx[1] + bx[3] <= h, "{bx:?} in {w}x{h}");
+                                }
+                            }
                             assert!(r.capture_reservations.get(c["key"].as_str().unwrap()).is_some_and(|(_, _, done)| *done));
                             assert!(matches!(c["viewport"].as_str(), Some("desktop" | "phone")));
                             assert!(c["width"].as_u64().is_some_and(|n| n > 0));
@@ -459,6 +524,7 @@ fn serve(mut stream: TcpStream, issuer: &str, knobs: &Mutex<Knobs>, record: &Mut
                             r.captures.push(c.clone());
                         }
                         json(200, serde_json::json!({"attached": captures.len()}))
+                        }
                     }
                 }
             }
